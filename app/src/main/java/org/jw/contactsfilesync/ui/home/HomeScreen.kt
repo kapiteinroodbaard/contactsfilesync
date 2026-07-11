@@ -51,7 +51,7 @@ fun HomeScreen(
     val context = LocalContext.current
     val wm = WorkManager.getInstance(context)
 
-    val syncedCount by container.syncDao.observeSyncedCount().collectAsStateWithLifecycle(0)
+    val syncedCount by container.settings.syncedCount.collectAsStateWithLifecycle(0)
     val conflictCount by container.syncDao.observeConflictCount().collectAsStateWithLifecycle(0)
     val lastSyncAt by container.settings.lastSyncAt.collectAsStateWithLifecycle(0L)
     val lastResult by container.settings.lastSyncResult.collectAsStateWithLifecycle(null)
