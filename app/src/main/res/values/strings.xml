@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Contacts File Sync</string>
+    <string name="sync_channel_name">Contact sync</string>
+    <string name="sync_channel_description">Shows progress while contacts are syncing.</string>
+</resources>
