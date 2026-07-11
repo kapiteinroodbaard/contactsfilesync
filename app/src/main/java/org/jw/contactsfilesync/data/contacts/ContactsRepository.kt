@@ -31,6 +31,34 @@ data class ContactSummary(
     val lastUpdated: Long,
 )
 
+/** Result of a bulk account deletion. */
+data class LocalDeleteResult(
+    val rawContactsDeleted: Int,
+    val syncedUids: List<String>,
+)
+
+/** One account holding contacts, with its contact count. A null [type] means device-local. */
+data class AccountBucket(
+    val type: String?,
+    val name: String?,
+    val count: Int,
+) {
+    /** Whether this is a cloud account whose deletion also removes contacts from that service. */
+    val isCloud: Boolean get() = !type.isNullOrEmpty() &&
+        type != ContactsRepository.ACCOUNT_TYPE &&
+        type !in setOf("vnd.sec.contact.phone", "com.android.contacts")
+
+    val label: String get() = when {
+        type.isNullOrEmpty() -> "Device (local)"
+        else -> name ?: type
+    }
+
+    val subtitle: String get() = when {
+        type.isNullOrEmpty() -> "$count contact(s)"
+        else -> "$count contact(s) · $type"
+    }
+}
+
 /**
  * Reads and writes contacts through ContactsContract.
  *
@@ -325,6 +353,60 @@ class ContactsRepository(private val context: Context) {
         val rawId = rawContactIdForUid(uid) ?: return false
         val uri = ContentUris.withAppendedId(RawContacts.CONTENT_URI, rawId)
         return resolver.delete(uri, null, null) > 0
+    }
+
+    /** Every account that currently holds contacts, with a contact count. `null` type = device-local. */
+    fun listAccounts(): List<AccountBucket> {
+        val counts = LinkedHashMap<Pair<String?, String?>, Int>()
+        resolver.query(
+            RawContacts.CONTENT_URI,
+            arrayOf(RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+            "${RawContacts.DELETED} = 0",
+            null,
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val type = if (c.isNull(0)) null else c.getString(0)
+                val name = if (c.isNull(1)) null else c.getString(1)
+                val key = type to name
+                counts[key] = (counts[key] ?: 0) + 1
+            }
+        }
+        return counts.map { (k, v) -> AccountBucket(k.first, k.second, v) }
+            .sortedByDescending { it.count }
+    }
+
+    /**
+     * Delete every raw contact belonging to one account. Returns how many were removed plus the
+     * UIDs of any that were tracked, so the caller can also remove their files.
+     */
+    fun deleteAccount(type: String?, name: String?): LocalDeleteResult {
+        val (accSel, accArgs) = accountSelection(type, name)
+
+        // UIDs of our markers on those raw contacts (Data exposes the raw contact's account).
+        val uids = ArrayList<String>()
+        resolver.query(
+            Data.CONTENT_URI,
+            arrayOf(Data.DATA1),
+            "${Data.MIMETYPE} = ? AND $accSel",
+            arrayOf(UID_MIME, *accArgs),
+            null,
+        )?.use { while (it.moveToNext()) it.getString(0)?.let { u -> uids += u } }
+
+        val deleted = resolver.delete(RawContacts.CONTENT_URI, accSel, accArgs)
+        return LocalDeleteResult(deleted, uids)
+    }
+
+    /** Build a `account_type <cmp> ? AND account_name <cmp> ?` selection that handles nulls. */
+    private fun accountSelection(type: String?, name: String?): Pair<String, Array<String>> {
+        val args = ArrayList<String>()
+        val sb = StringBuilder()
+        if (type == null) sb.append("${RawContacts.ACCOUNT_TYPE} IS NULL")
+        else { sb.append("${RawContacts.ACCOUNT_TYPE} = ?"); args += type }
+        sb.append(" AND ")
+        if (name == null) sb.append("${RawContacts.ACCOUNT_NAME} IS NULL")
+        else { sb.append("${RawContacts.ACCOUNT_NAME} = ?"); args += name }
+        return sb.toString() to args.toTypedArray()
     }
 
     fun contactIdForUid(uid: String): Long? {

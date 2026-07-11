@@ -318,6 +318,32 @@ class SyncEngine(
         )
     }
 
+    /**
+     * Delete all contacts in one account. Because the user chose "delete everywhere", this also
+     * removes their files so the deletion propagates via Syncthing, and clears their mappings.
+     * Requires an accessible folder; returns the number of contacts deleted, or -1 if the folder
+     * is unavailable (so nothing is deleted).
+     */
+    suspend fun deleteAccountEverywhere(accountType: String?, accountName: String?): Int = mutex.withLock {
+        val cfg = settings.snapshot()
+        val treeUri = cfg.folderUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        if (treeUri == null || !folder.isAccessible(treeUri)) return@withLock -1
+
+        val docByUid = folder.list(treeUri).associateBy { it.uid }
+        val result = contacts.deleteAccount(accountType, accountName)
+        var filesDeleted = 0
+        result.syncedUids.forEach { uid ->
+            docByUid[uid]?.let { if (folder.delete(treeUri, it.docId)) filesDeleted++ }
+            dao.deleteMappingByUid(uid)
+        }
+        logEvent(
+            SyncEventType.DELETE_PHONE, null,
+            "Deleted ${result.rawContactsDeleted} contact(s) from ${accountName ?: "device"}; " +
+                "removed $filesDeleted file(s) everywhere",
+        )
+        result.rawContactsDeleted
+    }
+
     private suspend fun fail(reason: String): SyncResult {
         settings.recordSyncResult(now(), "Skipped: $reason")
         return SyncResult(ok = false, message = reason)
