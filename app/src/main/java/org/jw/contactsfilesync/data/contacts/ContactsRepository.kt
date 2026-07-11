@@ -1,0 +1,486 @@
+package org.jw.contactsfilesync.data.contacts
+
+import android.content.ContentProviderOperation
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.provider.ContactsContract
+import android.provider.ContactsContract.CommonDataKinds.Email
+import android.provider.ContactsContract.CommonDataKinds.Event
+import android.provider.ContactsContract.CommonDataKinds.Nickname
+import android.provider.ContactsContract.CommonDataKinds.Note
+import android.provider.ContactsContract.CommonDataKinds.Organization
+import android.provider.ContactsContract.CommonDataKinds.Phone
+import android.provider.ContactsContract.CommonDataKinds.Photo
+import android.provider.ContactsContract.CommonDataKinds.StructuredName
+import android.provider.ContactsContract.CommonDataKinds.StructuredPostal
+import android.provider.ContactsContract.CommonDataKinds.Website
+import android.provider.ContactsContract.Data
+import android.provider.ContactsContract.RawContacts
+import org.jw.contactsfilesync.data.model.ContactPhoto
+import org.jw.contactsfilesync.data.model.ContactRecord
+import org.jw.contactsfilesync.data.model.EventDate
+import org.jw.contactsfilesync.data.model.PostalAddress
+import org.jw.contactsfilesync.data.model.TypedValue
+import java.util.UUID
+
+/** Lightweight change-detection row for one aggregate contact. */
+data class ContactSummary(
+    val contactId: Long,
+    val lookupKey: String?,
+    val lastUpdated: Long,
+)
+
+/**
+ * Reads and writes contacts through ContactsContract.
+ *
+ * The app's own UID is stored in a custom data row (see [UID_MIME]) on a RawContact so the
+ * uid↔contact link survives DB re-aggregation and app reinstall. Contacts imported from
+ * files are created under a dedicated local account this app owns.
+ */
+class ContactsRepository(private val context: Context) {
+
+    private val resolver get() = context.contentResolver
+
+    companion object {
+        const val ACCOUNT_TYPE = "org.jw.contactsfilesync"
+        const val ACCOUNT_NAME = "Contacts File Sync"
+        const val UID_MIME = "vnd.android.cursor.item/vnd.jw.contactsfilesync.uid"
+
+        /** Device-local account types (no sync adapter) — safe to write to. */
+        private val LOCAL_ACCOUNT_TYPES = setOf(
+            "vnd.sec.contact.phone", // Samsung device account
+            "com.android.contacts", // AOSP local
+        )
+
+        /** Messaging/social apps that add action rows; avoid hosting our marker here. */
+        private val APP_ACCOUNT_TYPES = setOf(
+            "org.thoughtcrime.securesms", // Signal
+            "com.whatsapp", // WhatsApp
+            "com.whatsapp.w4b", // WhatsApp Business
+            "org.telegram.messenger", // Telegram
+            "org.telegram.messenger.beta",
+            "com.viber.voip", // Viber
+            "com.google.android.apps.tachyon", // Google Meet/Duo
+            "com.facebook.messenger",
+            "com.facebook.katana",
+            "com.instagram.android",
+            "com.skype.raider",
+            "com.microsoft.teams",
+        )
+
+        private val MANAGED_MIMES = arrayOf(
+            StructuredName.CONTENT_ITEM_TYPE,
+            Nickname.CONTENT_ITEM_TYPE,
+            Phone.CONTENT_ITEM_TYPE,
+            Email.CONTENT_ITEM_TYPE,
+            StructuredPostal.CONTENT_ITEM_TYPE,
+            Organization.CONTENT_ITEM_TYPE,
+            Website.CONTENT_ITEM_TYPE,
+            Event.CONTENT_ITEM_TYPE,
+            Note.CONTENT_ITEM_TYPE,
+            Photo.CONTENT_ITEM_TYPE,
+        )
+    }
+
+    // ---- change detection ----
+
+    fun listSummaries(): List<ContactSummary> {
+        val projection = arrayOf(
+            ContactsContract.Contacts._ID,
+            ContactsContract.Contacts.LOOKUP_KEY,
+            ContactsContract.Contacts.CONTACT_LAST_UPDATED_TIMESTAMP,
+        )
+        val out = ArrayList<ContactSummary>()
+        resolver.query(ContactsContract.Contacts.CONTENT_URI, projection, null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                out += ContactSummary(
+                    contactId = c.getLong(0),
+                    lookupKey = c.getString(1),
+                    lastUpdated = if (c.isNull(2)) 0 else c.getLong(2),
+                )
+            }
+        }
+        return out
+    }
+
+    /** All uid↔contactId links currently on the device, read in one query. */
+    fun allUidMarkers(): Map<String, Long> {
+        val out = HashMap<String, Long>()
+        resolver.query(
+            Data.CONTENT_URI,
+            arrayOf(Data.DATA1, Data.CONTACT_ID),
+            "${Data.MIMETYPE} = ?",
+            arrayOf(UID_MIME),
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val uid = c.getString(0) ?: continue
+                out[uid] = c.getLong(1)
+            }
+        }
+        return out
+    }
+
+    fun getLastUpdatedForContact(contactId: Long): Long {
+        resolver.query(
+            ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, contactId),
+            arrayOf(ContactsContract.Contacts.CONTACT_LAST_UPDATED_TIMESTAMP),
+            null, null, null,
+        )?.use { if (it.moveToFirst() && !it.isNull(0)) return it.getLong(0) }
+        return 0
+    }
+
+    fun getUidForContact(contactId: Long): String? {
+        resolver.query(
+            Data.CONTENT_URI,
+            arrayOf(Data.DATA1),
+            "${Data.CONTACT_ID} = ? AND ${Data.MIMETYPE} = ?",
+            arrayOf(contactId.toString(), UID_MIME),
+            null,
+        )?.use { if (it.moveToFirst()) return it.getString(0) }
+        return null
+    }
+
+    /** Ensure the contact carries a UID marker; returns the uid (generating one if needed). */
+    fun ensureUid(contactId: Long): String? {
+        getUidForContact(contactId)?.let { return it }
+        val rawContactId = pickMarkerRawContactId(contactId) ?: return null
+        val uid = UUID.randomUUID().toString()
+        val values = ContentValues().apply {
+            put(Data.RAW_CONTACT_ID, rawContactId)
+            put(Data.MIMETYPE, UID_MIME)
+            put(Data.DATA1, uid)
+        }
+        return if (resolver.insert(Data.CONTENT_URI, values) != null) uid else null
+    }
+
+    /** Remove one UID marker data row (used when consolidating merged contacts). */
+    fun removeUidMarker(uid: String): Boolean =
+        resolver.delete(
+            Data.CONTENT_URI,
+            "${Data.MIMETYPE} = ? AND ${Data.DATA1} = ?",
+            arrayOf(UID_MIME, uid),
+        ) > 0
+
+    // ---- read ----
+
+    fun readContact(contactId: Long, uid: String, includePhoto: Boolean): ContactRecord? {
+        var displayName: String? = null
+        var given: String? = null
+        var family: String? = null
+        var middle: String? = null
+        var prefix: String? = null
+        var suffix: String? = null
+        var phoneticGiven: String? = null
+        var phoneticMiddle: String? = null
+        var phoneticFamily: String? = null
+        var nickname: String? = null
+        var organization: String? = null
+        var department: String? = null
+        var jobTitle: String? = null
+        val phones = ArrayList<TypedValue>()
+        val emails = ArrayList<TypedValue>()
+        val addresses = ArrayList<PostalAddress>()
+        val websites = ArrayList<TypedValue>()
+        val events = ArrayList<EventDate>()
+        val notes = ArrayList<String>()
+
+        val cursor = resolver.query(
+            Data.CONTENT_URI,
+            null,
+            "${Data.CONTACT_ID} = ?",
+            arrayOf(contactId.toString()),
+            null,
+        ) ?: return null
+
+        cursor.use { c ->
+            val mimeIdx = c.getColumnIndexOrThrow(Data.MIMETYPE)
+            fun str(col: String): String? = c.getColumnIndex(col).let { if (it < 0 || c.isNull(it)) null else c.getString(it) }
+            fun int(col: String): Int = c.getColumnIndex(col).let { if (it < 0 || c.isNull(it)) 0 else c.getInt(it) }
+            while (c.moveToNext()) {
+                when (c.getString(mimeIdx)) {
+                    StructuredName.CONTENT_ITEM_TYPE -> {
+                        displayName = str(StructuredName.DISPLAY_NAME)
+                        given = str(StructuredName.GIVEN_NAME)
+                        family = str(StructuredName.FAMILY_NAME)
+                        middle = str(StructuredName.MIDDLE_NAME)
+                        prefix = str(StructuredName.PREFIX)
+                        suffix = str(StructuredName.SUFFIX)
+                        phoneticGiven = str(StructuredName.PHONETIC_GIVEN_NAME)
+                        phoneticMiddle = str(StructuredName.PHONETIC_MIDDLE_NAME)
+                        phoneticFamily = str(StructuredName.PHONETIC_FAMILY_NAME)
+                    }
+                    Nickname.CONTENT_ITEM_TYPE -> nickname = str(Nickname.NAME)
+                    Phone.CONTENT_ITEM_TYPE -> str(Phone.NUMBER)?.let {
+                        phones += TypedValue(it, int(Phone.TYPE), str(Phone.LABEL))
+                    }
+                    Email.CONTENT_ITEM_TYPE -> str(Email.ADDRESS)?.let {
+                        emails += TypedValue(it, int(Email.TYPE), str(Email.LABEL))
+                    }
+                    StructuredPostal.CONTENT_ITEM_TYPE -> addresses += PostalAddress(
+                        formatted = str(StructuredPostal.FORMATTED_ADDRESS),
+                        street = str(StructuredPostal.STREET),
+                        poBox = str(StructuredPostal.POBOX),
+                        neighborhood = str(StructuredPostal.NEIGHBORHOOD),
+                        city = str(StructuredPostal.CITY),
+                        region = str(StructuredPostal.REGION),
+                        postcode = str(StructuredPostal.POSTCODE),
+                        country = str(StructuredPostal.COUNTRY),
+                        type = int(StructuredPostal.TYPE),
+                        label = str(StructuredPostal.LABEL),
+                    )
+                    Organization.CONTENT_ITEM_TYPE -> {
+                        organization = str(Organization.COMPANY)
+                        department = str(Organization.DEPARTMENT)
+                        jobTitle = str(Organization.TITLE)
+                    }
+                    Website.CONTENT_ITEM_TYPE -> str(Website.URL)?.let {
+                        websites += TypedValue(it, int(Website.TYPE), str(Website.LABEL))
+                    }
+                    Event.CONTENT_ITEM_TYPE -> str(Event.START_DATE)?.let {
+                        events += EventDate(it, int(Event.TYPE), str(Event.LABEL))
+                    }
+                    Note.CONTENT_ITEM_TYPE -> str(Note.NOTE)?.let { if (it.isNotBlank()) notes += it }
+                }
+            }
+        }
+
+        val photo = if (includePhoto) readPhoto(contactId) else null
+
+        return ContactRecord(
+            uid = uid,
+            displayName = displayName,
+            prefix = prefix,
+            given = given,
+            middle = middle,
+            family = family,
+            suffix = suffix,
+            phoneticGiven = phoneticGiven,
+            phoneticMiddle = phoneticMiddle,
+            phoneticFamily = phoneticFamily,
+            nickname = nickname,
+            organization = organization,
+            department = department,
+            jobTitle = jobTitle,
+            phones = phones,
+            emails = emails,
+            addresses = addresses,
+            websites = websites,
+            events = events,
+            notes = notes,
+            photo = photo,
+        )
+    }
+
+    private fun readPhoto(contactId: Long): ContactPhoto? {
+        val contactUri = ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, contactId)
+        return runCatching {
+            ContactsContract.Contacts.openContactPhotoInputStream(resolver, contactUri, true)
+                ?.use { ContactPhoto(it.readBytes(), "image/jpeg") }
+        }.getOrNull()?.takeIf { it.bytes.isNotEmpty() }
+    }
+
+    // ---- write ----
+
+    /** Create or fully rewrite the contact identified by [record].uid. Returns its contactId. */
+    fun upsert(record: ContactRecord, includePhoto: Boolean): Long? {
+        val existingRawId = rawContactIdForUid(record.uid)
+        val ops = ArrayList<ContentProviderOperation>()
+
+        val rawRef: Int
+        if (existingRawId != null) {
+            rawRef = -1
+            // Wipe managed data on the marked raw contact, then re-insert from the record.
+            ops += ContentProviderOperation.newDelete(Data.CONTENT_URI)
+                .withSelection(
+                    "${Data.RAW_CONTACT_ID} = ? AND ${Data.MIMETYPE} IN (${MANAGED_MIMES.joinToString(",") { "?" }})",
+                    (listOf(existingRawId.toString()) + MANAGED_MIMES).toTypedArray(),
+                )
+                .build()
+            buildDataOps(ops, record, includePhoto) { op -> op.withValue(Data.RAW_CONTACT_ID, existingRawId) }
+        } else {
+            rawRef = 0
+            ops += ContentProviderOperation.newInsert(RawContacts.CONTENT_URI)
+                .withValue(RawContacts.ACCOUNT_TYPE, ACCOUNT_TYPE)
+                .withValue(RawContacts.ACCOUNT_NAME, ACCOUNT_NAME)
+                .build()
+            ops += ContentProviderOperation.newInsert(Data.CONTENT_URI)
+                .withValueBackReference(Data.RAW_CONTACT_ID, rawRef)
+                .withValue(Data.MIMETYPE, UID_MIME)
+                .withValue(Data.DATA1, record.uid)
+                .build()
+            buildDataOps(ops, record, includePhoto) { op -> op.withValueBackReference(Data.RAW_CONTACT_ID, rawRef) }
+        }
+
+        val results = runCatching { resolver.applyBatch(ContactsContract.AUTHORITY, ops) }.getOrNull()
+            ?: return null
+
+        val rawContactId = existingRawId ?: results.firstOrNull()?.uri?.let { ContentUris.parseId(it) }
+        ?: return null
+        return contactIdForRawContact(rawContactId)
+    }
+
+    fun deleteByUid(uid: String): Boolean {
+        val rawId = rawContactIdForUid(uid) ?: return false
+        val uri = ContentUris.withAppendedId(RawContacts.CONTENT_URI, rawId)
+        return resolver.delete(uri, null, null) > 0
+    }
+
+    fun contactIdForUid(uid: String): Long? {
+        val rawId = rawContactIdForUid(uid) ?: return null
+        return contactIdForRawContact(rawId)
+    }
+
+    // ---- op builders ----
+
+    private fun buildDataOps(
+        ops: MutableList<ContentProviderOperation>,
+        record: ContactRecord,
+        includePhoto: Boolean,
+        bindRaw: (ContentProviderOperation.Builder) -> ContentProviderOperation.Builder,
+    ) {
+        fun insert(mime: String, block: ContentProviderOperation.Builder.() -> Unit) {
+            val b = ContentProviderOperation.newInsert(Data.CONTENT_URI)
+            bindRaw(b).withValue(Data.MIMETYPE, mime)
+            b.block()
+            ops += b.build()
+        }
+
+        val hasName = listOf(record.given, record.family, record.middle, record.prefix, record.suffix,
+            record.displayName).any { !it.isNullOrBlank() }
+        if (hasName) insert(StructuredName.CONTENT_ITEM_TYPE) {
+            withValue(StructuredName.DISPLAY_NAME, record.displayName)
+            withValue(StructuredName.GIVEN_NAME, record.given)
+            withValue(StructuredName.FAMILY_NAME, record.family)
+            withValue(StructuredName.MIDDLE_NAME, record.middle)
+            withValue(StructuredName.PREFIX, record.prefix)
+            withValue(StructuredName.SUFFIX, record.suffix)
+            withValue(StructuredName.PHONETIC_GIVEN_NAME, record.phoneticGiven)
+            withValue(StructuredName.PHONETIC_MIDDLE_NAME, record.phoneticMiddle)
+            withValue(StructuredName.PHONETIC_FAMILY_NAME, record.phoneticFamily)
+        }
+        record.nickname?.takeIf { it.isNotBlank() }?.let { nn ->
+            insert(Nickname.CONTENT_ITEM_TYPE) { withValue(Nickname.NAME, nn) }
+        }
+        record.phones.forEach { p ->
+            insert(Phone.CONTENT_ITEM_TYPE) {
+                withValue(Phone.NUMBER, p.value)
+                withValue(Phone.TYPE, p.type)
+                if (p.label != null) withValue(Phone.LABEL, p.label)
+            }
+        }
+        record.emails.forEach { e ->
+            insert(Email.CONTENT_ITEM_TYPE) {
+                withValue(Email.ADDRESS, e.value)
+                withValue(Email.TYPE, e.type)
+                if (e.label != null) withValue(Email.LABEL, e.label)
+            }
+        }
+        record.addresses.forEach { a ->
+            insert(StructuredPostal.CONTENT_ITEM_TYPE) {
+                withValue(StructuredPostal.FORMATTED_ADDRESS, a.formatted)
+                withValue(StructuredPostal.STREET, a.street)
+                withValue(StructuredPostal.POBOX, a.poBox)
+                withValue(StructuredPostal.NEIGHBORHOOD, a.neighborhood)
+                withValue(StructuredPostal.CITY, a.city)
+                withValue(StructuredPostal.REGION, a.region)
+                withValue(StructuredPostal.POSTCODE, a.postcode)
+                withValue(StructuredPostal.COUNTRY, a.country)
+                withValue(StructuredPostal.TYPE, a.type)
+                if (a.label != null) withValue(StructuredPostal.LABEL, a.label)
+            }
+        }
+        if (!record.organization.isNullOrBlank() || !record.department.isNullOrBlank() ||
+            !record.jobTitle.isNullOrBlank()
+        ) {
+            insert(Organization.CONTENT_ITEM_TYPE) {
+                withValue(Organization.COMPANY, record.organization)
+                withValue(Organization.DEPARTMENT, record.department)
+                withValue(Organization.TITLE, record.jobTitle)
+            }
+        }
+        record.websites.forEach { w ->
+            insert(Website.CONTENT_ITEM_TYPE) {
+                withValue(Website.URL, w.value)
+                withValue(Website.TYPE, w.type)
+                if (w.label != null) withValue(Website.LABEL, w.label)
+            }
+        }
+        record.events.forEach { ev ->
+            insert(Event.CONTENT_ITEM_TYPE) {
+                withValue(Event.START_DATE, ev.value)
+                withValue(Event.TYPE, ev.type)
+                if (ev.label != null) withValue(Event.LABEL, ev.label)
+            }
+        }
+        record.notes.forEach { note ->
+            insert(Note.CONTENT_ITEM_TYPE) { withValue(Note.NOTE, note) }
+        }
+        if (includePhoto) record.photo?.let { photo ->
+            insert(Photo.CONTENT_ITEM_TYPE) { withValue(Photo.PHOTO, photo.bytes) }
+        }
+    }
+
+    // ---- lookups ----
+
+    /**
+     * Choose which RawContact of an aggregate should carry our UID marker. We prefer a raw
+     * contact in a writable, well-behaved account so the marker survives and so import-updates
+     * don't rewrite fields on a raw contact owned by another app's sync adapter (Signal,
+     * WhatsApp, …). Preference: our account > device-local > Google > generic > messaging apps.
+     */
+    private fun pickMarkerRawContactId(contactId: Long): Long? {
+        var bestId: Long? = null
+        var bestScore = Int.MIN_VALUE
+        resolver.query(
+            RawContacts.CONTENT_URI,
+            arrayOf(RawContacts._ID, RawContacts.ACCOUNT_TYPE),
+            "${RawContacts.CONTACT_ID} = ?",
+            arrayOf(contactId.toString()),
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                val score = accountScore(if (c.isNull(1)) null else c.getString(1))
+                if (score > bestScore) {
+                    bestScore = score
+                    bestId = id
+                } else if (score == bestScore) {
+                    val current = bestId
+                    if (current != null && id < current) bestId = id // deterministic tie-break
+                }
+            }
+        }
+        return bestId
+    }
+
+    private fun accountScore(type: String?): Int = when {
+        type == ACCOUNT_TYPE -> 5 // our own local account — fully controlled
+        type.isNullOrEmpty() -> 4 // device-local: no sync adapter to strip/revert
+        type in LOCAL_ACCOUNT_TYPES -> 4
+        type == "com.google" -> 3 // well-behaved, preserves & syncs custom rows
+        type in APP_ACCOUNT_TYPES -> 0 // messaging/social apps: avoid
+        else -> 2 // unknown general account (Exchange, carrier, …)
+    }
+
+    private fun rawContactIdForUid(uid: String): Long? {
+        resolver.query(
+            Data.CONTENT_URI,
+            arrayOf(Data.RAW_CONTACT_ID),
+            "${Data.MIMETYPE} = ? AND ${Data.DATA1} = ?",
+            arrayOf(UID_MIME, uid),
+            null,
+        )?.use { if (it.moveToFirst()) return it.getLong(0) }
+        return null
+    }
+
+    private fun contactIdForRawContact(rawContactId: Long): Long? {
+        resolver.query(
+            ContentUris.withAppendedId(RawContacts.CONTENT_URI, rawContactId),
+            arrayOf(RawContacts.CONTACT_ID),
+            null, null, null,
+        )?.use { if (it.moveToFirst()) return it.getLong(0) }
+        return null
+    }
+}

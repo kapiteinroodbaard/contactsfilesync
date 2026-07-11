@@ -1,0 +1,336 @@
+package org.jw.contactsfilesync.sync
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.jw.contactsfilesync.data.contacts.ContactsRepository
+import org.jw.contactsfilesync.data.db.ConflictEntry
+import org.jw.contactsfilesync.data.db.ContactMapping
+import org.jw.contactsfilesync.data.db.SyncDao
+import org.jw.contactsfilesync.data.db.SyncEvent
+import org.jw.contactsfilesync.data.db.SyncEventType
+import org.jw.contactsfilesync.data.files.FolderRepository
+import org.jw.contactsfilesync.data.prefs.SettingsRepository
+import org.jw.contactsfilesync.data.vcard.VCardCodec
+
+data class SyncProgress(val phase: String, val done: Int, val total: Int)
+
+data class SyncResult(
+    val ok: Boolean,
+    val exported: Int = 0,
+    val imported: Int = 0,
+    val deletedOnPhone: Int = 0,
+    val deletedInFolder: Int = 0,
+    val merged: Int = 0,
+    val conflicts: Int = 0,
+    val errors: Int = 0,
+    val message: String,
+)
+
+/**
+ * Runs one full bidirectional sync cycle. Guarded by a mutex so a periodic run and a manual
+ * "Sync now" never overlap. Change detection is metadata-only; files/contacts are read only
+ * when their cheap change signal (phone timestamp, file mtime+size) differs from what the
+ * Room mapping recorded.
+ */
+class SyncEngine(
+    private val context: Context,
+    private val dao: SyncDao,
+    private val contacts: ContactsRepository,
+    private val folder: FolderRepository,
+    private val settings: SettingsRepository,
+) {
+    private val mutex = Mutex()
+
+    fun hasContactsPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    suspend fun sync(onProgress: (SyncProgress) -> Unit = {}): SyncResult = mutex.withLock {
+        val cfg = settings.snapshot()
+        if (cfg.folderUri == null) return@withLock fail("No folder selected")
+        if (!hasContactsPermission()) return@withLock fail("Contacts permission not granted")
+        val treeUri = runCatching { Uri.parse(cfg.folderUri) }.getOrNull()
+            ?: return@withLock fail("Invalid folder")
+        if (!folder.isAccessible(treeUri)) return@withLock fail("Folder no longer accessible")
+
+        var exported = 0
+        var imported = 0
+        var deletedPhone = 0
+        var deletedFolder = 0
+        var merged = 0
+        var errors = 0
+
+        val remoteStart = folder.list(treeUri)
+        val remoteByUid = remoteStart.filter { !it.isConflict }.associateBy { it.uid }.toMutableMap()
+
+        // ---- Phase M: consolidate merged contacts ----
+        // When two contacts are linked into one Android aggregate, that aggregate carries two of
+        // our UID markers. Keep a single canonical uid (min() → every device picks the same one),
+        // drop the other marker + its now-redundant file, and let Phase A re-export the surviving
+        // file with the aggregate's combined data. The dropped file's deletion propagates via
+        // Syncthing, so other devices converge to one merged contact too.
+        run {
+            val dupGroups = contacts.allUidMarkers().entries
+                .groupBy({ it.value }, { it.key })
+                .filter { it.value.size > 1 }
+            for ((_, uids) in dupGroups) {
+                val canonical = uids.minOrNull() ?: continue
+                uids.filter { it != canonical }.forEach { dup ->
+                    // Only drop the marker/mapping once the redundant file is truly gone — else a
+                    // lingering file would be re-imported next cycle and undo the merge.
+                    val rf = remoteByUid[dup]
+                    val fileGone = rf == null || folder.delete(treeUri, rf.docId)
+                    if (!fileGone) {
+                        errors++
+                        logEvent(SyncEventType.ERROR, dup, "Merge cleanup: couldn't delete file, will retry")
+                        return@forEach
+                    }
+                    contacts.removeUidMarker(dup)
+                    remoteByUid.remove(dup)
+                    dao.deleteMappingByUid(dup)
+                    merged++
+                    logEvent(SyncEventType.INFO, dup, "Merged into $canonical")
+                }
+            }
+        }
+
+        val markers = contacts.allUidMarkers() // recomputed after consolidation
+        val contactIdToUid = markers.entries.associate { (uid, cid) -> cid to uid }
+        val summaries = contacts.listSummaries()
+
+        // ---- Phase A: phone -> folder ----
+        val handledUids = HashSet<String>()
+        summaries.forEachIndexed { i, s ->
+            onProgress(SyncProgress("Exporting contacts", i, summaries.size))
+            runCatching {
+                val existingUid = contactIdToUid[s.contactId]
+                val uid = existingUid ?: contacts.ensureUid(s.contactId) ?: return@runCatching
+                handledUids += uid
+                val mapping = dao.getMappingByUid(uid)
+                val changed = mapping == null || mapping.lastPhoneUpdatedTs != s.lastUpdated
+                if (!changed) return@runCatching
+
+                val record = contacts.readContact(s.contactId, uid, cfg.includePhotos)
+                    ?: return@runCatching
+                val hash = VCardCodec.contentHash(record)
+                if (mapping?.lastContentHash == hash) {
+                    // Content unchanged (e.g. re-aggregation or a just-imported edit): only
+                    // refresh the recorded phone timestamp so we stop re-reading it.
+                    dao.upsertMapping(
+                        mapping.copy(
+                            androidContactId = s.contactId,
+                            lookupKey = s.lookupKey,
+                            lastPhoneUpdatedTs = s.lastUpdated,
+                            lastSyncedAt = now(),
+                        ),
+                    )
+                    return@runCatching
+                }
+                val content = VCardCodec.encode(record)
+                val docId = folder.write(treeUri, uid, content, mapping?.lastFileDocId)
+                    ?: run { errors++; logEvent(SyncEventType.ERROR, uid, "Failed to write file"); return@runCatching }
+                val stat = folder.stat(treeUri, docId)
+                dao.upsertMapping(
+                    ContactMapping(
+                        uid = uid,
+                        androidContactId = s.contactId,
+                        lookupKey = s.lookupKey,
+                        lastPhoneUpdatedTs = s.lastUpdated,
+                        lastFileDocId = docId,
+                        lastFileModified = stat?.modified ?: 0,
+                        lastFileSize = stat?.size ?: content.length.toLong(),
+                        lastContentHash = hash,
+                        deletedTombstone = false,
+                        lastSyncedAt = now(),
+                    ),
+                )
+                exported++
+                logEvent(SyncEventType.EXPORT, uid, "Exported ${record.displayName ?: uid}")
+            }.onFailure { errors++; logEvent(SyncEventType.ERROR, null, it.message ?: "export error") }
+        }
+
+        // ---- Phase B: folder -> phone (skip uids the phone already reconciled this cycle) ----
+        val toImport = remoteByUid.values.filter { it.uid !in handledUids }
+        toImport.forEachIndexed { i, rf ->
+            onProgress(SyncProgress("Importing files", i, toImport.size))
+            runCatching {
+                val mapping = dao.getMappingByUid(rf.uid)
+                val changed = mapping == null ||
+                    mapping.lastFileDocId == null ||
+                    mapping.lastFileModified != rf.modified ||
+                    mapping.lastFileSize != rf.size
+                if (!changed) return@runCatching
+
+                val text = folder.read(treeUri, rf.docId)
+                    ?: run { errors++; logEvent(SyncEventType.ERROR, rf.uid, "Failed to read file"); return@runCatching }
+                val parsed = VCardCodec.decode(text, rf.uid) ?: return@runCatching
+                val record = parsed.copy(uid = rf.uid)
+                val hash = VCardCodec.contentHash(record)
+                if (mapping?.lastContentHash == hash) {
+                    // File metadata changed but content matches what we already have.
+                    dao.upsertMapping(
+                        mapping.copy(
+                            lastFileDocId = rf.docId,
+                            lastFileModified = rf.modified,
+                            lastFileSize = rf.size,
+                            lastSyncedAt = now(),
+                        ),
+                    )
+                    return@runCatching
+                }
+                val contactId = contacts.upsert(record, cfg.includePhotos)
+                    ?: run { errors++; logEvent(SyncEventType.ERROR, rf.uid, "Failed to write contact"); return@runCatching }
+                dao.upsertMapping(
+                    ContactMapping(
+                        uid = rf.uid,
+                        androidContactId = contactId,
+                        lookupKey = null,
+                        lastPhoneUpdatedTs = contacts.getLastUpdatedForContact(contactId),
+                        lastFileDocId = rf.docId,
+                        lastFileModified = rf.modified,
+                        lastFileSize = rf.size,
+                        lastContentHash = hash,
+                        deletedTombstone = false,
+                        lastSyncedAt = now(),
+                    ),
+                )
+                imported++
+                logEvent(SyncEventType.IMPORT, rf.uid, "Imported ${record.displayName ?: rf.uid}")
+            }.onFailure { errors++; logEvent(SyncEventType.ERROR, rf.uid, it.message ?: "import error") }
+        }
+
+        // ---- Phase C: deletions (recompute both sides so this cycle's writes aren't misread) ----
+        val remoteAfter = folder.list(treeUri)
+        val remoteNormal = remoteAfter.filter { !it.isConflict }
+        val remoteNormalUids = remoteNormal.map { it.uid }.toSet()
+        val remoteDocByUid = remoteNormal.associate { it.uid to it.docId }
+        val phoneUids = contacts.allUidMarkers().keys
+        val tracked = dao.getAllMappings().filter { !it.deletedTombstone && it.lastFileDocId != null }
+
+        // Deletion is the only irreversible action, so it gets a safety net. A "candidate" is a
+        // contact present on one side but missing on the other. We refuse to propagate deletions
+        // when a whole side has vanished or a suspiciously large fraction would be wiped — the
+        // usual cause is a transient glitch (folder unmounted, Syncthing resetting, a contacts
+        // permission hiccup returning zero rows), not a real mass delete.
+        val phoneDeleteCandidates = tracked.count { it.uid in phoneUids && it.uid !in remoteNormalUids }
+        val fileDeleteCandidates = tracked.count { it.uid !in phoneUids && it.uid in remoteNormalUids }
+        val trackedOnPhone = tracked.count { it.uid in phoneUids }
+        val trackedOnFile = tracked.count { it.uid in remoteNormalUids }
+
+        val blockPhoneDeletions = phoneDeleteCandidates > 0 && (
+            remoteNormalUids.isEmpty() ||
+                (phoneDeleteCandidates >= DELETE_SAFETY_MIN && phoneDeleteCandidates * 2 >= trackedOnPhone)
+            )
+        val blockFileDeletions = fileDeleteCandidates > 0 && (
+            phoneUids.isEmpty() ||
+                (fileDeleteCandidates >= DELETE_SAFETY_MIN && fileDeleteCandidates * 2 >= trackedOnFile)
+            )
+        if (blockPhoneDeletions) {
+            errors++
+            logEvent(
+                SyncEventType.ERROR, null,
+                "Safety stop: the folder is empty or incomplete — kept $phoneDeleteCandidates contact(s) " +
+                    "instead of deleting them. Nothing was removed from your phone.",
+            )
+        }
+        if (blockFileDeletions) {
+            errors++
+            logEvent(
+                SyncEventType.ERROR, null,
+                "Safety stop: contacts read as empty or incomplete — kept $fileDeleteCandidates file(s).",
+            )
+        }
+
+        tracked.forEach { m ->
+            val onPhone = m.uid in phoneUids
+            val onFile = m.uid in remoteNormalUids
+            when {
+                onPhone && onFile -> Unit
+                onPhone && !onFile -> {
+                    // File deleted on another device → remove the contact here.
+                    if (blockPhoneDeletions) return@forEach // keep mapping; retry once the folder is back
+                    if (cfg.propagateDeletions && contacts.deleteByUid(m.uid)) {
+                        deletedPhone++
+                        logEvent(SyncEventType.DELETE_PHONE, m.uid, "Deleted contact (file removed)")
+                    }
+                    dao.deleteMappingByUid(m.uid)
+                }
+                !onPhone && onFile -> {
+                    // Contact deleted on this phone → remove its file.
+                    if (blockFileDeletions) return@forEach
+                    if (cfg.propagateDeletions) {
+                        val docId = remoteDocByUid[m.uid]
+                        if (docId != null && folder.delete(treeUri, docId)) {
+                            deletedFolder++
+                            logEvent(SyncEventType.DELETE_FILE, m.uid, "Deleted file (contact removed)")
+                        }
+                    }
+                    dao.deleteMappingByUid(m.uid)
+                }
+                else -> dao.deleteMappingByUid(m.uid) // gone from both sides
+            }
+        }
+
+        // ---- Phase D: reconcile Syncthing conflict files ----
+        val conflictFiles = remoteAfter.filter { it.isConflict }
+        val conflictDocIds = conflictFiles.map { it.docId }.toSet()
+        dao.getConflicts().forEach { if (it.docId !in conflictDocIds) dao.deleteConflict(it.docId) }
+        conflictFiles.forEach { cf ->
+            dao.upsertConflict(
+                ConflictEntry(
+                    docId = cf.docId,
+                    fileName = cf.fileName,
+                    uid = cf.uid,
+                    modified = cf.modified,
+                    firstSeen = now(),
+                ),
+            )
+        }
+        if (conflictFiles.isNotEmpty()) {
+            logEvent(SyncEventType.CONFLICT, null, "${conflictFiles.size} conflict file(s) need attention")
+        }
+
+        // Trim old history (keep 30 days).
+        dao.deleteEventsBefore(now() - 30L * 24 * 60 * 60 * 1000)
+
+        val msg = "↑$exported ↓$imported ✕phone $deletedPhone ✕file $deletedFolder" +
+            (if (merged > 0) " ⤳$merged merged" else "") +
+            (if (conflictFiles.isNotEmpty()) " ⚠${conflictFiles.size}" else "") +
+            (if (errors > 0) " (errors $errors)" else "")
+        settings.recordSyncResult(now(), msg)
+        SyncResult(
+            ok = errors == 0,
+            exported = exported,
+            imported = imported,
+            deletedOnPhone = deletedPhone,
+            deletedInFolder = deletedFolder,
+            merged = merged,
+            conflicts = conflictFiles.size,
+            errors = errors,
+            message = msg,
+        )
+    }
+
+    private suspend fun fail(reason: String): SyncResult {
+        settings.recordSyncResult(now(), "Skipped: $reason")
+        return SyncResult(ok = false, message = reason)
+    }
+
+    private suspend fun logEvent(type: SyncEventType, uid: String?, message: String) {
+        dao.insertEvent(SyncEvent(timestamp = now(), type = type.name, uid = uid, message = message))
+    }
+
+    private fun now() = System.currentTimeMillis()
+
+    companion object {
+        /** Below this many deletions we don't apply the "over half the set" bulk guard. */
+        private const val DELETE_SAFETY_MIN = 5
+    }
+}

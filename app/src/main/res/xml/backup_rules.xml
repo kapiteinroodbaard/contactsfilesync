@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- The Room sync-state DB and DataStore prefs may be backed up; they are
+         re-derivable from contacts + folder, so backup is optional but harmless. -->
+</full-backup-content>
