@@ -104,12 +104,21 @@ class SyncEngine(
         val markers = contacts.allUidMarkers() // recomputed after consolidation
         val contactIdToUid = markers.entries.associate { (uid, cid) -> cid to uid }
         val summaries = contacts.listSummaries()
+        val contactAccounts = if (cfg.enabledAccounts != null) contacts.contactAccountKeys() else emptyMap()
 
         // ---- Phase A: phone -> folder ----
         val handledUids = HashSet<String>()
         summaries.forEachIndexed { i, s ->
             onProgress(SyncProgress("Exporting contacts", i, summaries.size))
             runCatching {
+                // Account allowlist: export a contact only if one of its accounts is enabled.
+                // A contact already tracked but now in a disabled account is "frozen" — we neither
+                // re-export it nor let a file re-import over it, and we never delete it.
+                val enabled = cfg.enabledAccounts
+                if (enabled != null && contactAccounts[s.contactId]?.any { it in enabled } != true) {
+                    contactIdToUid[s.contactId]?.let { handledUids += it }
+                    return@runCatching
+                }
                 val existingUid = contactIdToUid[s.contactId]
                 val uid = existingUid ?: contacts.ensureUid(s.contactId) ?: return@runCatching
                 handledUids += uid
@@ -157,6 +166,8 @@ class SyncEngine(
         }
 
         // ---- Phase B: folder -> phone (skip uids the phone already reconciled this cycle) ----
+        // New contacts land in the device-local account (e.g. "DEVICE"), matching OS restores.
+        val (importType, importName) = contacts.deviceAccount()
         val toImport = remoteByUid.values.filter { it.uid !in handledUids }
         toImport.forEachIndexed { i, rf ->
             onProgress(SyncProgress("Importing files", i, toImport.size))
@@ -185,7 +196,7 @@ class SyncEngine(
                     )
                     return@runCatching
                 }
-                val contactId = contacts.upsert(record, cfg.includePhotos)
+                val contactId = contacts.upsert(record, cfg.includePhotos, importType, importName)
                     ?: run { errors++; logEvent(SyncEventType.ERROR, rf.uid, "Failed to write contact"); return@runCatching }
                 dao.upsertMapping(
                     ContactMapping(
@@ -278,6 +289,15 @@ class SyncEngine(
             }
         }
 
+        // Prune dead tracking rows (contact gone AND file gone) so the mapping table — and the
+        // "contacts synced" count derived from it — can never accumulate stale entries. This is
+        // pure bookkeeping (no contact/file is touched), so it is not subject to the safety guard.
+        dao.getAllMappings().forEach { m ->
+            if (!m.deletedTombstone && m.uid !in phoneUids && m.uid !in remoteNormalUids) {
+                dao.deleteMappingByUid(m.uid)
+            }
+        }
+
         // ---- Phase D: reconcile Syncthing conflict files ----
         val conflictFiles = remoteAfter.filter { it.isConflict }
         val conflictDocIds = conflictFiles.map { it.docId }.toSet()
@@ -296,6 +316,13 @@ class SyncEngine(
         if (conflictFiles.isNotEmpty()) {
             logEvent(SyncEventType.CONFLICT, null, "${conflictFiles.size} conflict file(s) need attention")
         }
+
+        // Honest "contacts synced" figure: this phone's contacts that are mirrored to a file,
+        // recomputed from live state so it reflects reality rather than accumulated mappings.
+        val syncedNow = dao.getAllMappings().count {
+            !it.deletedTombstone && it.uid in phoneUids && it.uid in remoteNormalUids
+        }
+        settings.setSyncedCount(syncedNow)
 
         // Trim old history (keep 30 days).
         dao.deleteEventsBefore(now() - 30L * 24 * 60 * 60 * 1000)

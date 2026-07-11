@@ -109,9 +109,13 @@ fun ConflictsScreen(container: AppContainer, onBack: () -> Unit) {
                                                 val record = VCardCodec.decode(text, c.uid)
                                                 if (record != null) {
                                                     val cfg = container.settings.snapshot()
+                                                    val (accType, accName) =
+                                                        container.contactsRepository.deviceAccount()
                                                     container.contactsRepository.upsert(
                                                         record.copy(uid = c.uid),
                                                         cfg.includePhotos,
+                                                        accType,
+                                                        accName,
                                                     )
                                                 }
                                             }

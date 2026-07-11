@@ -5,8 +5,10 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -20,6 +22,8 @@ data class SyncSettings(
     val intervalMinutes: Long,
     val includePhotos: Boolean,
     val propagateDeletions: Boolean,
+    /** Account keys allowed to export. null = all accounts (default). */
+    val enabledAccounts: Set<String>?,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -32,6 +36,8 @@ class SettingsRepository(private val context: Context) {
         val ONBOARDING_COMPLETE = booleanPreferencesKey("onboarding_complete")
         val LAST_SYNC_AT = longPreferencesKey("last_sync_at")
         val LAST_SYNC_RESULT = stringPreferencesKey("last_sync_result")
+        val SYNCED_COUNT = intPreferencesKey("synced_count")
+        val ENABLED_ACCOUNTS = stringSetPreferencesKey("enabled_accounts")
     }
 
     companion object {
@@ -54,6 +60,13 @@ class SettingsRepository(private val context: Context) {
     val lastSyncAt: Flow<Long> = context.dataStore.data.map { it[Keys.LAST_SYNC_AT] ?: 0L }
     val lastSyncResult: Flow<String?> = context.dataStore.data.map { it[Keys.LAST_SYNC_RESULT] }
 
+    /** Number of this phone's contacts currently mirrored to a file, as of the last sync. */
+    val syncedCount: Flow<Int> = context.dataStore.data.map { it[Keys.SYNCED_COUNT] ?: 0 }
+
+    /** Account keys allowed to sync; null = all accounts (default). */
+    val enabledAccounts: Flow<Set<String>?> =
+        context.dataStore.data.map { it[Keys.ENABLED_ACCOUNTS] }
+
     suspend fun snapshot(): SyncSettings {
         val prefs = context.dataStore.data.first()
         return SyncSettings(
@@ -61,6 +74,7 @@ class SettingsRepository(private val context: Context) {
             intervalMinutes = prefs[Keys.INTERVAL_MINUTES] ?: DEFAULT_INTERVAL_MINUTES,
             includePhotos = prefs[Keys.INCLUDE_PHOTOS] ?: true,
             propagateDeletions = prefs[Keys.PROPAGATE_DELETIONS] ?: true,
+            enabledAccounts = prefs[Keys.ENABLED_ACCOUNTS],
         )
     }
 
@@ -83,5 +97,13 @@ class SettingsRepository(private val context: Context) {
     suspend fun recordSyncResult(timestamp: Long, result: String) = context.dataStore.edit {
         it[Keys.LAST_SYNC_AT] = timestamp
         it[Keys.LAST_SYNC_RESULT] = result
+    }
+
+    suspend fun setSyncedCount(count: Int) =
+        context.dataStore.edit { it[Keys.SYNCED_COUNT] = count }
+
+    /** null clears the allowlist (sync all accounts, including any added later). */
+    suspend fun setEnabledAccounts(accounts: Set<String>?) = context.dataStore.edit { prefs ->
+        if (accounts == null) prefs.remove(Keys.ENABLED_ACCOUNTS) else prefs[Keys.ENABLED_ACCOUNTS] = accounts
     }
 }

@@ -37,12 +37,17 @@ data class LocalDeleteResult(
     val syncedUids: List<String>,
 )
 
+/** Stable string identity for an account (type,name), safe to persist. */
+fun accountKey(type: String?, name: String?): String = "${type ?: ""}${name ?: ""}"
+
 /** One account holding contacts, with its contact count. A null [type] means device-local. */
 data class AccountBucket(
     val type: String?,
     val name: String?,
     val count: Int,
 ) {
+    val key: String get() = accountKey(type, name)
+
     /** Whether this is a cloud account whose deletion also removes contacts from that service. */
     val isCloud: Boolean get() = !type.isNullOrEmpty() &&
         type != ContactsRepository.ACCOUNT_TYPE &&
@@ -311,8 +316,11 @@ class ContactsRepository(private val context: Context) {
 
     // ---- write ----
 
-    /** Create or fully rewrite the contact identified by [record].uid. Returns its contactId. */
-    fun upsert(record: ContactRecord, includePhoto: Boolean): Long? {
+    /**
+     * Create or fully rewrite the contact identified by [record].uid. New contacts are created
+     * under the ([accountType], [accountName]) account. Returns its contactId.
+     */
+    fun upsert(record: ContactRecord, includePhoto: Boolean, accountType: String?, accountName: String?): Long? {
         val existingRawId = rawContactIdForUid(record.uid)
         val ops = ArrayList<ContentProviderOperation>()
 
@@ -330,8 +338,8 @@ class ContactsRepository(private val context: Context) {
         } else {
             rawRef = 0
             ops += ContentProviderOperation.newInsert(RawContacts.CONTENT_URI)
-                .withValue(RawContacts.ACCOUNT_TYPE, ACCOUNT_TYPE)
-                .withValue(RawContacts.ACCOUNT_NAME, ACCOUNT_NAME)
+                .withValue(RawContacts.ACCOUNT_TYPE, accountType)
+                .withValue(RawContacts.ACCOUNT_NAME, accountName)
                 .build()
             ops += ContentProviderOperation.newInsert(Data.CONTENT_URI)
                 .withValueBackReference(Data.RAW_CONTACT_ID, rawRef)
@@ -353,6 +361,53 @@ class ContactsRepository(private val context: Context) {
         val rawId = rawContactIdForUid(uid) ?: return false
         val uri = ContentUris.withAppendedId(RawContacts.CONTENT_URI, rawId)
         return resolver.delete(uri, null, null) > 0
+    }
+
+    /**
+     * The on-device local account to place imported contacts in — matches where the OS puts
+     * restored contacts (e.g. "DEVICE" / com.android.contacts). Picks the local account holding
+     * the most contacts; falls back to the classic null local account if none exists yet.
+     */
+    fun deviceAccount(): Pair<String?, String?> {
+        val counts = HashMap<Pair<String?, String?>, Int>()
+        resolver.query(
+            RawContacts.CONTENT_URI,
+            arrayOf(RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+            "${RawContacts.DELETED} = 0",
+            null,
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val type = if (c.isNull(0)) null else c.getString(0)
+                val name = if (c.isNull(1)) null else c.getString(1)
+                val isLocal = type.isNullOrEmpty() || type in LOCAL_ACCOUNT_TYPES
+                if (isLocal) {
+                    val key = type to name
+                    counts[key] = (counts[key] ?: 0) + 1
+                }
+            }
+        }
+        return counts.maxByOrNull { it.value }?.key ?: (null to null)
+    }
+
+    /** contactId → the set of account keys of its raw contacts (a linked contact spans several). */
+    fun contactAccountKeys(): Map<Long, MutableSet<String>> {
+        val out = HashMap<Long, MutableSet<String>>()
+        resolver.query(
+            RawContacts.CONTENT_URI,
+            arrayOf(RawContacts.CONTACT_ID, RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+            "${RawContacts.DELETED} = 0",
+            null,
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                if (c.isNull(0)) continue
+                val type = if (c.isNull(1)) null else c.getString(1)
+                val name = if (c.isNull(2)) null else c.getString(2)
+                out.getOrPut(c.getLong(0)) { HashSet() }.add(accountKey(type, name))
+            }
+        }
+        return out
     }
 
     /** Every account that currently holds contacts, with a contact count. `null` type = device-local. */
