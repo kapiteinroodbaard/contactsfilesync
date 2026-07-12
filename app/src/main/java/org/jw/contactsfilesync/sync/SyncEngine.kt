@@ -8,6 +8,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.jw.contactsfilesync.data.contacts.ContactsRepository
+import org.jw.contactsfilesync.data.contacts.accountKey
 import org.jw.contactsfilesync.data.db.ConflictEntry
 import org.jw.contactsfilesync.data.db.ContactMapping
 import org.jw.contactsfilesync.data.db.SyncDao
@@ -104,18 +105,22 @@ class SyncEngine(
         val markers = contacts.allUidMarkers() // recomputed after consolidation
         val contactIdToUid = markers.entries.associate { (uid, cid) -> cid to uid }
         val summaries = contacts.listSummaries()
-        val contactAccounts = if (cfg.enabledAccounts != null) contacts.contactAccountKeys() else emptyMap()
+
+        // Sync is fixed to the device-local account ("DEVICE"): it is both the only account we
+        // export from and the account we import into, so contacts converge to DEVICE on every
+        // device. Contacts in other accounts (Google, Signal annotations, …) are ignored.
+        val (deviceType, deviceName) = contacts.deviceAccount()
+        val deviceKey = accountKey(deviceType, deviceName)
+        val contactAccounts = contacts.contactAccountKeys()
 
         // ---- Phase A: phone -> folder ----
         val handledUids = HashSet<String>()
         summaries.forEachIndexed { i, s ->
             onProgress(SyncProgress("Exporting contacts", i, summaries.size))
             runCatching {
-                // Account allowlist: export a contact only if one of its accounts is enabled.
-                // A contact already tracked but now in a disabled account is "frozen" — we neither
-                // re-export it nor let a file re-import over it, and we never delete it.
-                val enabled = cfg.enabledAccounts
-                if (enabled != null && contactAccounts[s.contactId]?.any { it in enabled } != true) {
+                // Only export DEVICE contacts. A previously-synced contact now outside DEVICE is
+                // "frozen" — not re-exported, not re-imported over, and never deleted.
+                if (contactAccounts[s.contactId]?.contains(deviceKey) != true) {
                     contactIdToUid[s.contactId]?.let { handledUids += it }
                     return@runCatching
                 }
@@ -166,8 +171,7 @@ class SyncEngine(
         }
 
         // ---- Phase B: folder -> phone (skip uids the phone already reconciled this cycle) ----
-        // New contacts land in the device-local account (e.g. "DEVICE"), matching OS restores.
-        val (importType, importName) = contacts.deviceAccount()
+        // New contacts land in the DEVICE account computed above, matching OS restores.
         val toImport = remoteByUid.values.filter { it.uid !in handledUids }
         toImport.forEachIndexed { i, rf ->
             onProgress(SyncProgress("Importing files", i, toImport.size))
@@ -196,7 +200,7 @@ class SyncEngine(
                     )
                     return@runCatching
                 }
-                val contactId = contacts.upsert(record, cfg.includePhotos, importType, importName)
+                val contactId = contacts.upsert(record, cfg.includePhotos, deviceType, deviceName)
                     ?: run { errors++; logEvent(SyncEventType.ERROR, rf.uid, "Failed to write contact"); return@runCatching }
                 dao.upsertMapping(
                     ContactMapping(
@@ -267,7 +271,7 @@ class SyncEngine(
                 onPhone && !onFile -> {
                     // File deleted on another device → remove the contact here.
                     if (blockPhoneDeletions) return@forEach // keep mapping; retry once the folder is back
-                    if (cfg.propagateDeletions && contacts.deleteByUid(m.uid)) {
+                    if (contacts.deleteByUid(m.uid)) {
                         deletedPhone++
                         logEvent(SyncEventType.DELETE_PHONE, m.uid, "Deleted contact (file removed)")
                     }
@@ -276,12 +280,10 @@ class SyncEngine(
                 !onPhone && onFile -> {
                     // Contact deleted on this phone → remove its file.
                     if (blockFileDeletions) return@forEach
-                    if (cfg.propagateDeletions) {
-                        val docId = remoteDocByUid[m.uid]
-                        if (docId != null && folder.delete(treeUri, docId)) {
-                            deletedFolder++
-                            logEvent(SyncEventType.DELETE_FILE, m.uid, "Deleted file (contact removed)")
-                        }
+                    val docId = remoteDocByUid[m.uid]
+                    if (docId != null && folder.delete(treeUri, docId)) {
+                        deletedFolder++
+                        logEvent(SyncEventType.DELETE_FILE, m.uid, "Deleted file (contact removed)")
                     }
                     dao.deleteMappingByUid(m.uid)
                 }
