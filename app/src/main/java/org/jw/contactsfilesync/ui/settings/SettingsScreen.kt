@@ -19,7 +19,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -63,9 +62,7 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
         SettingsRepository.DEFAULT_INTERVAL_MINUTES,
     )
     val includePhotos by container.settings.includePhotos.collectAsStateWithLifecycle(true)
-    val propagateDeletions by container.settings.propagateDeletions.collectAsStateWithLifecycle(true)
     val folderUri by container.settings.folderUri.collectAsStateWithLifecycle(null)
-    val enabledAccounts by container.settings.enabledAccounts.collectAsStateWithLifecycle(null)
 
     val folderLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
@@ -80,83 +77,6 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
     var accounts by remember { mutableStateOf<List<AccountBucket>?>(null) }
     var pending by remember { mutableStateOf<AccountBucket?>(null) }
     var deleting by remember { mutableStateOf(false) }
-
-    var showFilter by remember { mutableStateOf(false) }
-    var filterAccounts by remember { mutableStateOf<List<AccountBucket>?>(null) }
-    var filterChecked by remember { mutableStateOf<Set<String>>(emptySet()) }
-
-    LaunchedEffect(showFilter) {
-        if (showFilter) {
-            val list = withContext(Dispatchers.IO) { container.contactsRepository.listAccounts() }
-            filterAccounts = list
-            filterChecked = enabledAccounts ?: list.map { it.key }.toSet()
-        }
-    }
-
-    if (showFilter) {
-        AlertDialog(
-            onDismissRequest = { showFilter = false },
-            title = { Text("Accounts to sync") },
-            text = {
-                val list = filterAccounts
-                when {
-                    list == null -> Text("Loading accounts…")
-                    list.isEmpty() -> Text("No contacts found on this phone.")
-                    else -> Column {
-                        Text(
-                            "Only contacts in the checked accounts are exported to files. " +
-                                "Contacts in unchecked accounts are ignored (existing files are left as-is).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        list.forEach { acc ->
-                            val isChecked = acc.key in filterChecked
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        filterChecked =
-                                            if (isChecked) filterChecked - acc.key else filterChecked + acc.key
-                                    }
-                                    .padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(checked = isChecked, onCheckedChange = null)
-                                Column(Modifier.weight(1f).padding(start = 8.dp)) {
-                                    Text(acc.label, style = MaterialTheme.typography.bodyLarge)
-                                    Text(
-                                        acc.subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = filterAccounts != null,
-                    onClick = {
-                        val list = filterAccounts
-                        if (list != null) {
-                            val allKeys = list.map { it.key }.toSet()
-                            // All checked → store null so future new accounts also sync.
-                            val toStore = if (filterChecked == allKeys) null else filterChecked
-                            scope.launch {
-                                container.settings.setEnabledAccounts(toStore)
-                                SyncScheduler.syncNow(context)
-                            }
-                        }
-                        showFilter = false
-                    },
-                ) { Text("Save") }
-            },
-            dismissButton = { TextButton(onClick = { showFilter = false }) { Text("Cancel") } },
-        )
-    }
 
     LaunchedEffect(showAccounts) {
         if (showAccounts && accounts == null) {
@@ -295,12 +215,6 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
                 checked = includePhotos,
                 onCheckedChange = { scope.launch { container.settings.setIncludePhotos(it) } },
             )
-            ToggleRow(
-                title = "Propagate deletions",
-                subtitle = "Deleting on one device deletes everywhere. Turn off to never auto-delete.",
-                checked = propagateDeletions,
-                onCheckedChange = { scope.launch { container.settings.setPropagateDeletions(it) } },
-            )
 
             HorizontalDivider()
             SectionHeader("Sync folder")
@@ -314,22 +228,6 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
                 OutlinedButton(onClick = { folderLauncher.launch(null) }) {
                     Text(if (folderUri == null) "Choose folder" else "Change folder")
                 }
-            }
-
-            HorizontalDivider()
-            SectionHeader("Synced accounts")
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
-                Text(
-                    if (enabledAccounts == null) {
-                        "Syncing contacts from all accounts."
-                    } else {
-                        "Syncing contacts from ${enabledAccounts!!.size} selected account(s)."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(12.dp))
-                OutlinedButton(onClick = { showFilter = true }) { Text("Choose accounts…") }
             }
 
             HorizontalDivider()
