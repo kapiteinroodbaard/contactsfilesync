@@ -4,21 +4,37 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Person head -->
+
+    <!-- Sync ring: two arcs -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,38m-11,0a11,11 0,1 1,22 0a11,11 0,1 1,-22 0" />
-    <!-- Person shoulders -->
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M28,54 A26,26 0 0 1 80,54" />
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,52c-9.5,0 -17,6 -17,14v3h34v-3C71,58 63.5,52 54,52z" />
-    <!-- Sync arrows around the person -->
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M80,54 A26,26 0 0 1 28,54" />
+
+    <!-- Arrowheads: right points down, left points up -->
     <path
-        android:fillColor="#FFFFFF"
-        android:fillAlpha="0.9"
-        android:pathData="M74,44a20,20 0,0 0,-6.5 -8.2l-2.8,3.6A15.5,15.5 0,0 1,69.4 45.2z" />
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M73,54 L87,54 L80,62 Z" />
     <path
-        android:fillColor="#FFFFFF"
-        android:fillAlpha="0.9"
-        android:pathData="M34,64a20,20 0,0 0,6.5 8.2l2.8,-3.6A15.5,15.5 0,0 1,38.6 62.8z" />
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M35,54 L21,54 L28,46 Z" />
+
+    <!-- Person, centered inside the ring -->
+    <group
+        android:scaleX="2.0"
+        android:scaleY="2.0"
+        android:translateX="30"
+        android:translateY="30">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M12,12c2.21,0 4,-1.79 4,-4s-1.79,-4 -4,-4 -4,1.79 -4,4 1.79,4 4,4zM12,14c-2.67,0 -8,1.34 -8,4v2h16v-2c0,-2.66 -5.33,-4 -8,-4z" />
+    </group>
 </vector>
