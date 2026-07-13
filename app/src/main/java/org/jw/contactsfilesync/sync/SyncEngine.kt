@@ -7,8 +7,10 @@ import android.net.Uri
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.jw.contactsfilesync.data.contacts.ContactSummary
 import org.jw.contactsfilesync.data.contacts.ContactsRepository
 import org.jw.contactsfilesync.data.contacts.accountKey
+import org.jw.contactsfilesync.data.files.RemoteFile
 import org.jw.contactsfilesync.data.db.ConflictEntry
 import org.jw.contactsfilesync.data.db.ContactMapping
 import org.jw.contactsfilesync.data.db.SyncDao
@@ -68,7 +70,20 @@ class SyncEngine(
         var merged = 0
         var errors = 0
 
+        // Cheap reads we need regardless — reused for both the early-out and the full cycle.
+        val summaries = contacts.listSummaries()
         val remoteStart = folder.list(treeUri)
+
+        // Early-out: if neither contacts nor the folder changed since the last completed sync,
+        // there is nothing to do. This skips the whole multi-scan cycle on idle ticks (the
+        // dominant battery cost). Any add/edit/delete/merge/conflict moves the phone timestamp or
+        // the folder listing, so it always changes the signature and forces a full cycle.
+        val signature = signature(summaries, remoteStart)
+        if (signature == cfg.lastSyncSignature) {
+            settings.recordSyncResult(now(), "No changes")
+            return@withLock SyncResult(ok = true, message = "No changes")
+        }
+
         val remoteByUid = remoteStart.filter { !it.isConflict }.associateBy { it.uid }.toMutableMap()
 
         // ---- Phase M: consolidate merged contacts ----
@@ -77,8 +92,10 @@ class SyncEngine(
         // drop the other marker + its now-redundant file, and let Phase A re-export the surviving
         // file with the aggregate's combined data. The dropped file's deletion propagates via
         // Syncthing, so other devices converge to one merged contact too.
+        val markers0 = contacts.allUidMarkers()
+        val removedDups = HashSet<String>()
         run {
-            val dupGroups = contacts.allUidMarkers().entries
+            val dupGroups = markers0.entries
                 .groupBy({ it.value }, { it.key })
                 .filter { it.value.size > 1 }
             for ((_, uids) in dupGroups) {
@@ -96,22 +113,29 @@ class SyncEngine(
                     contacts.removeUidMarker(dup)
                     remoteByUid.remove(dup)
                     dao.deleteMappingByUid(dup)
+                    removedDups += dup
                     merged++
                     logEvent(SyncEventType.INFO, dup, "Merged into $canonical")
                 }
             }
         }
 
-        val markers = contacts.allUidMarkers() // recomputed after consolidation
+        // Markers after consolidation, derived without a second full scan.
+        val markers = if (removedDups.isEmpty()) markers0 else markers0.filterKeys { it !in removedDups }
         val contactIdToUid = markers.entries.associate { (uid, cid) -> cid to uid }
-        val summaries = contacts.listSummaries()
 
         // Sync is fixed to the device-local account ("DEVICE"): it is both the only account we
         // export from and the account we import into, so contacts converge to DEVICE on every
         // device. Contacts in other accounts (Google, Signal annotations, …) are ignored.
-        val (deviceType, deviceName) = contacts.deviceAccount()
+        // One RawContacts scan yields both the device account and each contact's account keys.
+        val accounts = contacts.scanAccounts()
+        val deviceType = accounts.deviceType
+        val deviceName = accounts.deviceName
         val deviceKey = accountKey(deviceType, deviceName)
-        val contactAccounts = contacts.contactAccountKeys()
+        val contactAccounts = accounts.contactAccountKeys
+
+        // Load all mappings once for the export/import lookups (avoids N+M point queries).
+        val mappingByUid = dao.getAllMappings().associateBy { it.uid }
 
         // ---- Phase A: phone -> folder ----
         val handledUids = HashSet<String>()
@@ -127,7 +151,7 @@ class SyncEngine(
                 val existingUid = contactIdToUid[s.contactId]
                 val uid = existingUid ?: contacts.ensureUid(s.contactId) ?: return@runCatching
                 handledUids += uid
-                val mapping = dao.getMappingByUid(uid)
+                val mapping = mappingByUid[uid]
                 val changed = mapping == null || mapping.lastPhoneUpdatedTs != s.lastUpdated
                 if (!changed) return@runCatching
 
@@ -176,7 +200,7 @@ class SyncEngine(
         toImport.forEachIndexed { i, rf ->
             onProgress(SyncProgress("Importing files", i, toImport.size))
             runCatching {
-                val mapping = dao.getMappingByUid(rf.uid)
+                val mapping = mappingByUid[rf.uid]
                 val changed = mapping == null ||
                     mapping.lastFileDocId == null ||
                     mapping.lastFileModified != rf.modified ||
@@ -227,7 +251,8 @@ class SyncEngine(
         val remoteNormalUids = remoteNormal.map { it.uid }.toSet()
         val remoteDocByUid = remoteNormal.associate { it.uid to it.docId }
         val phoneUids = contacts.allUidMarkers().keys
-        val tracked = dao.getAllMappings().filter { !it.deletedTombstone && it.lastFileDocId != null }
+        val mappingsAfter = dao.getAllMappings()
+        val tracked = mappingsAfter.filter { !it.deletedTombstone && it.lastFileDocId != null }
 
         // Deletion is the only irreversible action, so it gets a safety net. A "candidate" is a
         // contact present on one side but missing on the other. We refuse to propagate deletions
@@ -294,7 +319,7 @@ class SyncEngine(
         // Prune dead tracking rows (contact gone AND file gone) so the mapping table — and the
         // "contacts synced" count derived from it — can never accumulate stale entries. This is
         // pure bookkeeping (no contact/file is touched), so it is not subject to the safety guard.
-        dao.getAllMappings().forEach { m ->
+        mappingsAfter.forEach { m ->
             if (!m.deletedTombstone && m.uid !in phoneUids && m.uid !in remoteNormalUids) {
                 dao.deleteMappingByUid(m.uid)
             }
@@ -321,10 +346,15 @@ class SyncEngine(
 
         // Honest "contacts synced" figure: this phone's contacts that are mirrored to a file,
         // recomputed from live state so it reflects reality rather than accumulated mappings.
-        val syncedNow = dao.getAllMappings().count {
+        val syncedNow = mappingsAfter.count {
             !it.deletedTombstone && it.uid in phoneUids && it.uid in remoteNormalUids
         }
         settings.setSyncedCount(syncedNow)
+
+        // Record the settled state so the next idle tick can early-out. Reuse remoteAfter (already
+        // fresh after this cycle's writes); re-read summaries once since imports/marker inserts
+        // bump phone timestamps.
+        settings.setLastSyncSignature(signature(contacts.listSummaries(), remoteAfter))
 
         // Trim old history (keep 30 days).
         dao.deleteEventsBefore(now() - 30L * 24 * 60 * 60 * 1000)
@@ -387,5 +417,19 @@ class SyncEngine(
     companion object {
         /** Below this many deletions we don't apply the "over half the set" bulk guard. */
         private const val DELETE_SAFETY_MIN = 5
+
+        /**
+         * Order-independent fingerprint of the phone + folder state. Any contact add/edit/delete
+         * changes a `lastUpdated` (so the phone terms move); any file add/edit/delete/rename or a
+         * new conflict file changes the folder terms. Equal signatures ⇒ nothing to sync.
+         */
+        fun signature(summaries: List<ContactSummary>, files: List<RemoteFile>): String {
+            val phoneSum = summaries.sumOf { it.contactId * 1_000_003L + it.lastUpdated }
+            val phoneMax = summaries.maxOfOrNull { it.lastUpdated } ?: 0L
+            val normal = files.filter { !it.isConflict }
+            val fileSum = normal.sumOf { it.uid.hashCode().toLong() * 131L + it.modified * 31L + it.size }
+            val conflicts = files.size - normal.size
+            return "${summaries.size}|$phoneSum|$phoneMax|${normal.size}|$fileSum|$conflicts"
+        }
     }
 }

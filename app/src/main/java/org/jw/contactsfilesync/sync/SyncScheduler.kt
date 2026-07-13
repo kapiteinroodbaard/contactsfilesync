@@ -1,6 +1,7 @@
 package org.jw.contactsfilesync.sync
 
 import android.content.Context
+import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
@@ -24,7 +25,11 @@ object SyncScheduler {
             return
         }
         val minutes = intervalMinutes.coerceAtLeast(MIN_PERIODIC_MINUTES)
-        val request = PeriodicWorkRequestBuilder<SyncWorker>(minutes, TimeUnit.MINUTES).build()
+        // Pause scheduled syncs when the battery is low. ("Sync now" stays unconstrained.)
+        val constraints = Constraints.Builder().setRequiresBatteryNotLow(true).build()
+        val request = PeriodicWorkRequestBuilder<SyncWorker>(minutes, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .build()
         wm.enqueueUniquePeriodicWork(PERIODIC_WORK, ExistingPeriodicWorkPolicy.UPDATE, request)
     }
 

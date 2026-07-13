@@ -37,6 +37,13 @@ data class LocalDeleteResult(
     val syncedUids: List<String>,
 )
 
+/** Device-local account + per-contact account keys, from one RawContacts scan. */
+data class AccountScan(
+    val deviceType: String?,
+    val deviceName: String?,
+    val contactAccountKeys: Map<Long, Set<String>>,
+)
+
 /** Stable string identity for an account (type,name), safe to persist. */
 fun accountKey(type: String?, name: String?): String = "${type ?: ""}${name ?: ""}"
 
@@ -390,9 +397,14 @@ class ContactsRepository(private val context: Context) {
         return counts.maxByOrNull { it.value }?.key ?: (null to null)
     }
 
-    /** contactId → the set of account keys of its raw contacts (a linked contact spans several). */
-    fun contactAccountKeys(): Map<Long, MutableSet<String>> {
-        val out = HashMap<Long, MutableSet<String>>()
+    /**
+     * One `RawContacts` pass that returns both the device-local account (see [deviceAccount])
+     * and each contact's set of account keys — so the sync engine scans the table once instead
+     * of twice per cycle.
+     */
+    fun scanAccounts(): AccountScan {
+        val keysByContact = HashMap<Long, MutableSet<String>>()
+        val localCounts = HashMap<Pair<String?, String?>, Int>()
         resolver.query(
             RawContacts.CONTENT_URI,
             arrayOf(RawContacts.CONTACT_ID, RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
@@ -401,13 +413,19 @@ class ContactsRepository(private val context: Context) {
             null,
         )?.use { c ->
             while (c.moveToNext()) {
-                if (c.isNull(0)) continue
                 val type = if (c.isNull(1)) null else c.getString(1)
                 val name = if (c.isNull(2)) null else c.getString(2)
-                out.getOrPut(c.getLong(0)) { HashSet() }.add(accountKey(type, name))
+                if (!c.isNull(0)) {
+                    keysByContact.getOrPut(c.getLong(0)) { HashSet() }.add(accountKey(type, name))
+                }
+                if (type.isNullOrEmpty() || type in LOCAL_ACCOUNT_TYPES) {
+                    val key = type to name
+                    localCounts[key] = (localCounts[key] ?: 0) + 1
+                }
             }
         }
-        return out
+        val device = localCounts.maxByOrNull { it.value }?.key ?: (null to null)
+        return AccountScan(device.first, device.second, keysByContact)
     }
 
     /** Every account that currently holds contacts, with a contact count. `null` type = device-local. */

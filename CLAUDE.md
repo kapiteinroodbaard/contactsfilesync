@@ -28,6 +28,11 @@ GRADLE=~/androidbuild/gradle-8.13/bin/gradle   # use this, not ./gradlew (wrappe
 "$GRADLE" :app:testDebugUnitTest --tests "*.VCardCodecTest.roundTripPreservesCoreFields" --no-daemon
 ```
 
+Only **pure-JVM logic is unit-tested** (`app/src/test`): `VCardCodecTest` (vCard round-trip +
+content hashing) and `SyncSignatureTest` (the early-out signature). Anything touching
+ContactsContract / SAF / WorkManager is verified on a device, not in JVM tests — keep such logic
+out of `VCardCodec` and the `signature()` helper so they stay testable.
+
 `adb` is at `~/androidbuild/sdk/platform-tools/adb`; `aapt2` (for inspecting the APK) at
 `~/androidbuild/sdk/build-tools/36.0.0/aapt2`. No device is normally connected. If the build
 cannot resolve Kotlin errors from the tail of output, grep for `^e: `.
@@ -43,15 +48,21 @@ The pivot type is `data/model/ContactRecord` — a device-independent contact. `
 never the name.
 
 **`SyncEngine.sync()` is the whole system** and runs as five ordered phases in one mutex-guarded
-cycle (`sync/SyncEngine.kt`):
+cycle (`sync/SyncEngine.kt`). It begins with a **battery early-out**: it computes an
+order-independent `signature(summaries, files)` from the one cheap contacts scan + one folder
+listing it needs anyway, and if it equals the `lastSyncSignature` stored at the end of the last
+completed cycle, it records "No changes" and returns before doing any further scans/reads. The
+signature is re-stored (from post-cycle state) at the end of a full cycle. Phases:
 
 - **M — merge consolidation:** if one Android aggregate carries several of our UID markers (two
   contacts were linked), keep the lexicographically smallest UID (deterministic across devices),
   delete the redundant marker + file, let Phase A re-export the survivor with combined data.
-- **A — phone → folder:** for each contact whose `CONTACT_LAST_UPDATED_TIMESTAMP` changed, encode
-  and write `<uid>.vcf`.
+- **A — phone → folder:** for each **DEVICE-account** contact whose `CONTACT_LAST_UPDATED_TIMESTAMP`
+  changed, encode and write `<uid>.vcf`. Contacts in other accounts (Google, Signal annotations, …)
+  are skipped; a once-synced contact that has since left DEVICE is "frozen" (not re-exported, not
+  re-imported over, never deleted).
 - **B — folder → phone:** for each file whose mtime/size changed and is not owned by a
-  still-present phone contact this cycle, decode and upsert.
+  still-present phone contact this cycle, decode and upsert **into the DEVICE account**.
 - **C — deletions:** propagate missing-on-one-side removals, gated by safety guards (below).
 - **D — conflicts:** record `*.sync-conflict-*.vcf` for the UI; never auto-import them.
 
@@ -67,6 +78,15 @@ Three invariants make this work — do not break them:
 3. **Deletions hard-delete the mapping row** (there is no live tombstone). This is what lets a
    restored `.vcf` re-import. The `deletedTombstone` column exists but is never set true.
 
+**Sync scope is the device-local "DEVICE" account only** — hardcoded, no per-account UI.
+`ContactsRepository.deviceAccount()` detects it as the local account (null type or
+`com.android.contacts`) holding the most contacts. DEVICE is both the only account exported *and*
+the account new imports are created in, so contacts converge to DEVICE on every device. Imports
+deliberately do **not** go to a custom app-owned account: an account type not registered with
+AccountManager can be purged by ContactsProvider's account cleanup, whereas DEVICE is permanent.
+Messaging apps like Signal only *annotate* existing DEVICE contacts (custom-mimetype action rows
+we ignore); they own no real data, so there's nothing to sync from them.
+
 **UID durability:** the UID is stored both in the vCard and as a hidden ContactsContract data row
 (`ContactsRepository.UID_MIME`) placed on the *safest* raw contact of an aggregate
 (`pickMarkerRawContactId`: our account > device-local > Google > generic > messaging apps last),
@@ -80,8 +100,9 @@ stop" to History instead.
 **Scheduling:** `SyncScheduler` uses WorkManager — periodic (hourly default; interval options incl.
 15-min floor and manual-only) + an expedited one-shot for "Sync now". `SyncWorker` runs the engine
 as **ordinary background work — deliberately no foreground service** (the data-sync FGS path was
-the source of on-device crashes and buys nothing for a short local sync). `BootReceiver`
-reschedules after reboot/update.
+the source of on-device crashes and buys nothing for a short local sync). The periodic request
+carries a `setRequiresBatteryNotLow(true)` constraint (scheduled syncs pause on low battery);
+"Sync now" is unconstrained. `BootReceiver` reschedules after reboot/update.
 
 **DI is a hand-rolled `AppContainer`, not Hilt** — everything is constructor-injected; workers and
 screens reach it via `(applicationContext as ContactsFileSyncApp).container`.
@@ -97,3 +118,10 @@ repo/DAO Flows via `collectAsStateWithLifecycle` and call repositories/`SyncSche
   deterministic and Android's exact date strings round-trip.
 - ez-vcard adds property types via the property's `getTypes()` list; there is no `.version()` on
   the text writer (set `vcard.version` instead).
+- The home "Contacts synced" figure is recomputed every sync (`SettingsRepository.syncedCount`) as
+  the count of DEVICE contacts that have a file — **not** a raw `contact_mapping` row count.
+  Each sync also prunes mapping rows whose contact *and* file are both gone. (Displaying the raw
+  row count previously caused a doubling bug after delete/re-import cycles.)
+- "Delete contacts by account" (Settings → Danger zone) uses `ContactsRepository.listAccounts()` /
+  `deleteAccount()`; it deletes an account's contacts *and* their files (propagates everywhere),
+  so it is gated behind a confirmation and requires an accessible folder.
