@@ -22,6 +22,8 @@ data class SyncSettings(
     val includePhotos: Boolean,
     /** Signature of phone+folder state at the end of the last completed sync (for the early-out). */
     val lastSyncSignature: String?,
+    /** Label (group table) fingerprint at the end of the last completed sync. */
+    val lastLabelFingerprint: String?,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -35,6 +37,7 @@ class SettingsRepository(private val context: Context) {
         val LAST_SYNC_RESULT = stringPreferencesKey("last_sync_result")
         val SYNCED_COUNT = intPreferencesKey("synced_count")
         val LAST_SYNC_SIGNATURE = stringPreferencesKey("last_sync_signature")
+        val LAST_LABEL_FINGERPRINT = stringPreferencesKey("last_label_fingerprint")
     }
 
     companion object {
@@ -65,6 +68,7 @@ class SettingsRepository(private val context: Context) {
             intervalMinutes = prefs[Keys.INTERVAL_MINUTES] ?: DEFAULT_INTERVAL_MINUTES,
             includePhotos = prefs[Keys.INCLUDE_PHOTOS] ?: true,
             lastSyncSignature = prefs[Keys.LAST_SYNC_SIGNATURE],
+            lastLabelFingerprint = prefs[Keys.LAST_LABEL_FINGERPRINT],
         )
     }
 
@@ -89,6 +93,9 @@ class SettingsRepository(private val context: Context) {
     suspend fun setSyncedCount(count: Int) =
         context.dataStore.edit { it[Keys.SYNCED_COUNT] = count }
 
-    suspend fun setLastSyncSignature(signature: String) =
-        context.dataStore.edit { it[Keys.LAST_SYNC_SIGNATURE] = signature }
+    suspend fun setLastSyncSignature(signature: String, labelFingerprint: String) =
+        context.dataStore.edit {
+            it[Keys.LAST_SYNC_SIGNATURE] = signature
+            it[Keys.LAST_LABEL_FINGERPRINT] = labelFingerprint
+        }
 }

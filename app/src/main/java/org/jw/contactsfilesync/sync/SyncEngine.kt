@@ -73,12 +73,14 @@ class SyncEngine(
         // Cheap reads we need regardless — reused for both the early-out and the full cycle.
         val summaries = contacts.listSummaries()
         val remoteStart = folder.list(treeUri)
+        val labelPrint = contacts.labelFingerprint()
 
         // Early-out: if neither contacts nor the folder changed since the last completed sync,
         // there is nothing to do. This skips the whole multi-scan cycle on idle ticks (the
         // dominant battery cost). Any add/edit/delete/merge/conflict moves the phone timestamp or
-        // the folder listing, so it always changes the signature and forces a full cycle.
-        val signature = signature(summaries, remoteStart)
+        // the folder listing, so it always changes the signature and forces a full cycle. Label
+        // renames/deletions move neither, so the group table's fingerprint is folded in too.
+        val signature = signature(summaries, remoteStart, labelPrint)
         if (signature == cfg.lastSyncSignature) {
             settings.recordSyncResult(now(), "No changes")
             return@withLock SyncResult(ok = true, message = "No changes")
@@ -133,6 +135,12 @@ class SyncEngine(
         val deviceName = accounts.deviceName
         val deviceKey = accountKey(deviceType, deviceName)
         val contactAccounts = accounts.contactAccountKeys
+        val labelTitles = contacts.labelGroups(deviceType, deviceName)
+
+        // A renamed or deleted label changes its members' content without bumping their phone
+        // timestamps, so re-read every DEVICE contact once; the content hash below still skips
+        // the ones that didn't change. Also covers the first sync after labels were introduced.
+        val labelsChanged = labelPrint != cfg.lastLabelFingerprint
 
         // Load all mappings once for the export/import lookups (avoids N+M point queries).
         val mappingByUid = dao.getAllMappings().associateBy { it.uid }
@@ -152,10 +160,10 @@ class SyncEngine(
                 val uid = existingUid ?: contacts.ensureUid(s.contactId) ?: return@runCatching
                 handledUids += uid
                 val mapping = mappingByUid[uid]
-                val changed = mapping == null || mapping.lastPhoneUpdatedTs != s.lastUpdated
+                val changed = labelsChanged || mapping == null || mapping.lastPhoneUpdatedTs != s.lastUpdated
                 if (!changed) return@runCatching
 
-                val record = contacts.readContact(s.contactId, uid, cfg.includePhotos)
+                val record = contacts.readContact(s.contactId, uid, cfg.includePhotos, labelTitles)
                     ?: return@runCatching
                 val hash = VCardCodec.contentHash(record)
                 if (mapping?.lastContentHash == hash) {
@@ -352,9 +360,13 @@ class SyncEngine(
         settings.setSyncedCount(syncedNow)
 
         // Record the settled state so the next idle tick can early-out. Reuse remoteAfter (already
-        // fresh after this cycle's writes); re-read summaries once since imports/marker inserts
-        // bump phone timestamps.
-        settings.setLastSyncSignature(signature(contacts.listSummaries(), remoteAfter))
+        // fresh after this cycle's writes); re-read summaries and labels once since imports/marker
+        // inserts bump phone timestamps and imports may create labels.
+        val labelPrintAfter = contacts.labelFingerprint()
+        settings.setLastSyncSignature(
+            signature(contacts.listSummaries(), remoteAfter, labelPrintAfter),
+            labelPrintAfter,
+        )
 
         // Trim old history (keep 30 days).
         dao.deleteEventsBefore(now() - 30L * 24 * 60 * 60 * 1000)
@@ -421,15 +433,16 @@ class SyncEngine(
         /**
          * Order-independent fingerprint of the phone + folder state. Any contact add/edit/delete
          * changes a `lastUpdated` (so the phone terms move); any file add/edit/delete/rename or a
-         * new conflict file changes the folder terms. Equal signatures ⇒ nothing to sync.
+         * new conflict file changes the folder terms; any label add/rename/delete changes
+         * [labels]. Equal signatures ⇒ nothing to sync.
          */
-        fun signature(summaries: List<ContactSummary>, files: List<RemoteFile>): String {
+        fun signature(summaries: List<ContactSummary>, files: List<RemoteFile>, labels: String = ""): String {
             val phoneSum = summaries.sumOf { it.contactId * 1_000_003L + it.lastUpdated }
             val phoneMax = summaries.maxOfOrNull { it.lastUpdated } ?: 0L
             val normal = files.filter { !it.isConflict }
             val fileSum = normal.sumOf { it.uid.hashCode().toLong() * 131L + it.modified * 31L + it.size }
             val conflicts = files.size - normal.size
-            return "${summaries.size}|$phoneSum|$phoneMax|${normal.size}|$fileSum|$conflicts"
+            return "${summaries.size}|$phoneSum|$phoneMax|${normal.size}|$fileSum|$conflicts|$labels"
         }
     }
 }

@@ -92,6 +92,14 @@ we ignore); they own no real data, so there's nothing to sync from them.
 (`pickMarkerRawContactId`: our account > device-local > Google > generic > messaging apps last),
 so it survives and so import-writes don't fight another app's sync adapter (Signal, WhatsApp, …).
 
+**Labels** (ContactsContract groups) sync as vCard `CATEGORIES`, matched across devices by exact
+title (duplicates → lowest group id). Only the DEVICE account's non-system, non-deleted groups
+count; imports create missing groups there. Adding/removing a member bumps the contact timestamp,
+but renaming/deleting a label does **not** (and a deleted local group lingers as a `deleted=1`
+tombstone), so `ContactsRepository.labelFingerprint()` is folded into the early-out signature and,
+when it differs from `lastLabelFingerprint`, Phase A re-reads every DEVICE contact (the content
+hash still skips unchanged ones). Empty labels are not synced.
+
 **Deletion safety:** `SyncEngine` refuses to propagate deletions when a whole side reads empty or
 more than ~half of tracked items would be wiped (min 5) — the usual cause is a transient glitch
 (folder unmounted, contacts query returned nothing), not a real mass delete. It logs a "Safety

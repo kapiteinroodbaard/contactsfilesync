@@ -7,6 +7,7 @@ import android.content.Context
 import android.provider.ContactsContract
 import android.provider.ContactsContract.CommonDataKinds.Email
 import android.provider.ContactsContract.CommonDataKinds.Event
+import android.provider.ContactsContract.CommonDataKinds.GroupMembership
 import android.provider.ContactsContract.CommonDataKinds.Nickname
 import android.provider.ContactsContract.CommonDataKinds.Note
 import android.provider.ContactsContract.CommonDataKinds.Organization
@@ -16,6 +17,7 @@ import android.provider.ContactsContract.CommonDataKinds.StructuredName
 import android.provider.ContactsContract.CommonDataKinds.StructuredPostal
 import android.provider.ContactsContract.CommonDataKinds.Website
 import android.provider.ContactsContract.Data
+import android.provider.ContactsContract.Groups
 import android.provider.ContactsContract.RawContacts
 import org.jw.contactsfilesync.data.model.ContactPhoto
 import org.jw.contactsfilesync.data.model.ContactRecord
@@ -205,7 +207,17 @@ class ContactsRepository(private val context: Context) {
 
     // ---- read ----
 
-    fun readContact(contactId: Long, uid: String, includePhoto: Boolean): ContactRecord? {
+    /**
+     * Read one aggregate contact. [labelTitles] maps the sync account's label group ids to their
+     * titles (see [labelGroups]); memberships in any other group (system groups, other accounts'
+     * labels) are ignored.
+     */
+    fun readContact(
+        contactId: Long,
+        uid: String,
+        includePhoto: Boolean,
+        labelTitles: Map<Long, String> = emptyMap(),
+    ): ContactRecord? {
         var displayName: String? = null
         var given: String? = null
         var family: String? = null
@@ -225,6 +237,7 @@ class ContactsRepository(private val context: Context) {
         val websites = ArrayList<TypedValue>()
         val events = ArrayList<EventDate>()
         val notes = ArrayList<String>()
+        val labels = ArrayList<String>()
 
         val cursor = resolver.query(
             Data.CONTENT_URI,
@@ -282,6 +295,8 @@ class ContactsRepository(private val context: Context) {
                         events += EventDate(it, int(Event.TYPE), str(Event.LABEL))
                     }
                     Note.CONTENT_ITEM_TYPE -> str(Note.NOTE)?.let { if (it.isNotBlank()) notes += it }
+                    GroupMembership.CONTENT_ITEM_TYPE -> str(GroupMembership.GROUP_ROW_ID)
+                        ?.toLongOrNull()?.let { labelTitles[it] }?.let { labels += it }
                 }
             }
         }
@@ -309,6 +324,7 @@ class ContactsRepository(private val context: Context) {
             websites = websites,
             events = events,
             notes = notes,
+            labels = labels,
             photo = photo,
         )
     }
@@ -331,6 +347,12 @@ class ContactsRepository(private val context: Context) {
         val existingRawId = rawContactIdForUid(record.uid)
         val ops = ArrayList<ContentProviderOperation>()
 
+        // Memberships must point at groups of the raw contact's own account. Missing labels are
+        // created up front (outside the batch) since the data rows need their group ids.
+        val (groupType, groupName) = existingRawId?.let { rawContactAccount(it) } ?: (accountType to accountName)
+        val accountGroups = labelGroups(groupType, groupName)
+        val labelGroupIds = resolveLabelGroups(record.labels, accountGroups, groupType, groupName)
+
         val rawRef: Int
         if (existingRawId != null) {
             rawRef = -1
@@ -341,7 +363,17 @@ class ContactsRepository(private val context: Context) {
                     (listOf(existingRawId.toString()) + MANAGED_MIMES).toTypedArray(),
                 )
                 .build()
-            buildDataOps(ops, record, includePhoto) { op -> op.withValue(Data.RAW_CONTACT_ID, existingRawId) }
+            // Also drop memberships of this account's labels; system groups are left alone.
+            if (accountGroups.isNotEmpty()) {
+                ops += ContentProviderOperation.newDelete(Data.CONTENT_URI)
+                    .withSelection(
+                        "${Data.RAW_CONTACT_ID} = ? AND ${Data.MIMETYPE} = ? AND " +
+                            "${GroupMembership.GROUP_ROW_ID} IN (${accountGroups.keys.joinToString(",")})",
+                        arrayOf(existingRawId.toString(), GroupMembership.CONTENT_ITEM_TYPE),
+                    )
+                    .build()
+            }
+            buildDataOps(ops, record, includePhoto, labelGroupIds) { op -> op.withValue(Data.RAW_CONTACT_ID, existingRawId) }
         } else {
             rawRef = 0
             ops += ContentProviderOperation.newInsert(RawContacts.CONTENT_URI)
@@ -353,7 +385,7 @@ class ContactsRepository(private val context: Context) {
                 .withValue(Data.MIMETYPE, UID_MIME)
                 .withValue(Data.DATA1, record.uid)
                 .build()
-            buildDataOps(ops, record, includePhoto) { op -> op.withValueBackReference(Data.RAW_CONTACT_ID, rawRef) }
+            buildDataOps(ops, record, includePhoto, labelGroupIds) { op -> op.withValueBackReference(Data.RAW_CONTACT_ID, rawRef) }
         }
 
         val results = runCatching { resolver.applyBatch(ContactsContract.AUTHORITY, ops) }.getOrNull()
@@ -487,12 +519,98 @@ class ContactsRepository(private val context: Context) {
         return contactIdForRawContact(rawId)
     }
 
+    // ---- labels ----
+
+    /**
+     * The live labels of one account: group id → title. Excludes deleted groups (a local account
+     * has no sync adapter, so deleted groups linger as `deleted=1` tombstones) and system groups
+     * ("My Contacts", "Starred in Android", …).
+     */
+    fun labelGroups(type: String?, name: String?): Map<Long, String> {
+        val (accSel, accArgs) = accountSelection(type, name)
+        val out = HashMap<Long, String>()
+        resolver.query(
+            Groups.CONTENT_URI,
+            arrayOf(Groups._ID, Groups.TITLE),
+            "${Groups.DELETED} = 0 AND ${Groups.SYSTEM_ID} IS NULL AND $accSel",
+            accArgs,
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                if (!c.isNull(1)) out[c.getLong(0)] = c.getString(1)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Order-independent fingerprint of every non-system group (including tombstones). Renaming or
+     * deleting a label doesn't touch its members' CONTACT_LAST_UPDATED_TIMESTAMP, so the sync
+     * engine uses this to notice such changes and re-read contacts.
+     */
+    fun labelFingerprint(): String {
+        var count = 0
+        var sum = 0L
+        resolver.query(
+            Groups.CONTENT_URI,
+            arrayOf(Groups._ID, Groups.TITLE, Groups.DELETED, Groups.ACCOUNT_TYPE, Groups.ACCOUNT_NAME),
+            "${Groups.SYSTEM_ID} IS NULL",
+            null,
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                count++
+                val row = "${c.getLong(0)}|${c.getString(1)}|${c.getInt(2)}|${c.getString(3)}|${c.getString(4)}"
+                sum += row.hashCode().toLong()
+            }
+        }
+        return "$count|$sum"
+    }
+
+    /**
+     * Map label titles to group ids in the given account, creating missing groups. Duplicate
+     * titles (the provider allows them) resolve to the lowest id so every device picks the same.
+     */
+    private fun resolveLabelGroups(
+        labels: List<String>,
+        existing: Map<Long, String>,
+        type: String?,
+        name: String?,
+    ): List<Long> {
+        if (labels.isEmpty()) return emptyList()
+        val idByTitle = existing.entries.groupBy({ it.value }, { it.key }).mapValues { it.value.min() }
+        return labels.distinct().mapNotNull { title ->
+            idByTitle[title] ?: resolver.insert(
+                Groups.CONTENT_URI,
+                ContentValues().apply {
+                    put(Groups.TITLE, title)
+                    put(Groups.ACCOUNT_TYPE, type)
+                    put(Groups.ACCOUNT_NAME, name)
+                },
+            )?.let { ContentUris.parseId(it) }
+        }
+    }
+
+    private fun rawContactAccount(rawContactId: Long): Pair<String?, String?>? {
+        resolver.query(
+            ContentUris.withAppendedId(RawContacts.CONTENT_URI, rawContactId),
+            arrayOf(RawContacts.ACCOUNT_TYPE, RawContacts.ACCOUNT_NAME),
+            null, null, null,
+        )?.use {
+            if (it.moveToFirst()) {
+                return (if (it.isNull(0)) null else it.getString(0)) to (if (it.isNull(1)) null else it.getString(1))
+            }
+        }
+        return null
+    }
+
     // ---- op builders ----
 
     private fun buildDataOps(
         ops: MutableList<ContentProviderOperation>,
         record: ContactRecord,
         includePhoto: Boolean,
+        labelGroupIds: List<Long>,
         bindRaw: (ContentProviderOperation.Builder) -> ContentProviderOperation.Builder,
     ) {
         fun insert(mime: String, block: ContentProviderOperation.Builder.() -> Unit) {
@@ -574,6 +692,9 @@ class ContactsRepository(private val context: Context) {
         }
         if (includePhoto) record.photo?.let { photo ->
             insert(Photo.CONTENT_ITEM_TYPE) { withValue(Photo.PHOTO, photo.bytes) }
+        }
+        labelGroupIds.forEach { groupId ->
+            insert(GroupMembership.CONTENT_ITEM_TYPE) { withValue(GroupMembership.GROUP_ROW_ID, groupId) }
         }
     }
 
