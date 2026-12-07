@@ -61,8 +61,9 @@ signature is re-stored (from post-cycle state) at the end of a full cycle. Phase
   changed, encode and write `<uid>.vcf`. Contacts in other accounts (Google, Signal annotations, …)
   are skipped; a once-synced contact that has since left DEVICE is "frozen" (not re-exported, not
   re-imported over, never deleted).
-- **B — folder → phone:** for each file whose mtime/size changed and is not owned by a
-  still-present phone contact this cycle, decode and upsert **into the DEVICE account**.
+- **B — folder → phone:** for each file whose mtime/size changed and was not claimed by a
+  phone-side change this cycle (Phase A claims a uid only when the phone timestamp moved or it
+  rewrote the file — phone wins), decode and upsert **into the DEVICE account**.
 - **C — deletions:** propagate missing-on-one-side removals, gated by safety guards (below).
 - **D — conflicts:** record `*.sync-conflict-*.vcf` for the UI; never auto-import them.
 
@@ -91,6 +92,14 @@ we ignore); they own no real data, so there's nothing to sync from them.
 (`ContactsRepository.UID_MIME`) placed on the *safest* raw contact of an aggregate
 (`pickMarkerRawContactId`: our account > device-local > Google > generic > messaging apps last),
 so it survives and so import-writes don't fight another app's sync adapter (Signal, WhatsApp, …).
+
+**Labels** (ContactsContract groups) sync as vCard `CATEGORIES`, matched across devices by exact
+title (duplicates → lowest group id). Only the DEVICE account's non-system, non-deleted groups
+count; imports create missing groups there. Adding/removing a member bumps the contact timestamp,
+but renaming/deleting a label does **not** (and a deleted local group lingers as a `deleted=1`
+tombstone), so `ContactsRepository.labelFingerprint()` is folded into the early-out signature and,
+when it differs from `lastLabelFingerprint`, Phase A re-reads every DEVICE contact (the content
+hash still skips unchanged ones). Empty labels are not synced.
 
 **Deletion safety:** `SyncEngine` refuses to propagate deletions when a whole side reads empty or
 more than ~half of tracked items would be wiped (min 5) — the usual cause is a transient glitch

@@ -73,6 +73,28 @@ class VCardCodecTest {
     }
 
     @Test
+    fun labelsRoundTripSortedAndOrderIndependent() {
+        val base = sample("dddddddd-0000-0000-0000-000000000000")
+        val labeled = base.copy(labels = listOf("Werk", "Familie, ruim", "Werk", " "))
+        val text = VCardCodec.encode(labeled)
+        assertTrue(text.contains("CATEGORIES:"))
+
+        val decoded = VCardCodec.decode(text, fallbackUid = "unused")!!
+        assertEquals(listOf("Familie, ruim", "Werk"), decoded.labels) // comma inside a label survives
+        assertEquals(
+            VCardCodec.contentHash(labeled),
+            VCardCodec.contentHash(base.copy(labels = listOf("Familie, ruim", "Werk"))),
+        )
+        assertNotEquals(VCardCodec.contentHash(base), VCardCodec.contentHash(labeled))
+    }
+
+    @Test
+    fun noLabelsEncodesWithoutCategories() {
+        // Unlabeled contacts must encode exactly as before labels existed (no mass re-export).
+        assertTrue(!VCardCodec.encode(sample("eeeeeeee-0000-0000-0000-000000000000")).contains("CATEGORIES"))
+    }
+
+    @Test
     fun editingContentChangesHash() {
         val base = sample("cccccccc-0000-0000-0000-000000000000")
         val edited = base.copy(jobTitle = "Senior Engineer")

@@ -52,6 +52,15 @@ class SyncSignatureTest {
     }
 
     @Test
+    fun labelChangeChangesSignature() {
+        // Label renames/deletions don't move contact timestamps; only the label term catches them.
+        assertNotEquals(
+            SyncEngine.signature(contacts, files, "2|100"),
+            SyncEngine.signature(contacts, files, "2|101"),
+        )
+    }
+
+    @Test
     fun newConflictFileChangesSignature() {
         val withConflict = files + file("a", 10, 100, conflict = true)
         assertNotEquals(SyncEngine.signature(contacts, files), SyncEngine.signature(contacts, withConflict))

@@ -29,6 +29,8 @@ data class ContactRecord(
     val websites: List<TypedValue> = emptyList(),
     val events: List<EventDate> = emptyList(),
     val notes: List<String> = emptyList(),
+    /** Contact labels (ContactsContract groups), identified across devices by title. */
+    val labels: List<String> = emptyList(),
     val photo: ContactPhoto? = null,
 )
 

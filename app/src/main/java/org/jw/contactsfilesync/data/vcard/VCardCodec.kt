@@ -127,6 +127,11 @@ object VCardCodec {
             }
         }
         record.notes.forEach { if (it.isNotBlank()) v.addNote(Note(it)) }
+        // Sorted so label order never affects the content hash. Omitted when empty, so contacts
+        // without labels encode exactly as before.
+        normalizeLabels(record.labels).takeIf { it.isNotEmpty() }?.let {
+            v.setCategories(*it.toTypedArray())
+        }
         record.photo?.let { v.addPhoto(Photo(it.bytes, imageTypeOf(it.mimeType))) }
 
         // prodId=false keeps output deterministic (no library-version string) → stable hashing.
@@ -185,6 +190,7 @@ object VCardCodec {
             }.filter { it.value.isNotBlank() },
             events = events,
             notes = v.notes.mapNotNull { it.value }.filter { it.isNotBlank() },
+            labels = normalizeLabels(v.categoriesList.flatMap { it.values }),
             photo = v.photos.firstOrNull()?.let { p ->
                 p.data?.let { ContactPhoto(it, mimeOf(p.contentType)) }
             },
@@ -197,6 +203,10 @@ object VCardCodec {
         val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
     }
+
+    /** Labels are matched by exact title: drop blanks and duplicates, sort for determinism. */
+    fun normalizeLabels(labels: List<String>): List<String> =
+        labels.filter { it.isNotBlank() }.distinct().sorted()
 
     // ---- helpers ----
 
