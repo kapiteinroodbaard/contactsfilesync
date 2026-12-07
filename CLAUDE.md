@@ -61,8 +61,9 @@ signature is re-stored (from post-cycle state) at the end of a full cycle. Phase
   changed, encode and write `<uid>.vcf`. Contacts in other accounts (Google, Signal annotations, …)
   are skipped; a once-synced contact that has since left DEVICE is "frozen" (not re-exported, not
   re-imported over, never deleted).
-- **B — folder → phone:** for each file whose mtime/size changed and is not owned by a
-  still-present phone contact this cycle, decode and upsert **into the DEVICE account**.
+- **B — folder → phone:** for each file whose mtime/size changed and was not claimed by a
+  phone-side change this cycle (Phase A claims a uid only when the phone timestamp moved or it
+  rewrote the file — phone wins), decode and upsert **into the DEVICE account**.
 - **C — deletions:** propagate missing-on-one-side removals, gated by safety guards (below).
 - **D — conflicts:** record `*.sync-conflict-*.vcf` for the UI; never auto-import them.
 

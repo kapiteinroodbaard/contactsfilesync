@@ -158,10 +158,13 @@ class SyncEngine(
                 }
                 val existingUid = contactIdToUid[s.contactId]
                 val uid = existingUid ?: contacts.ensureUid(s.contactId) ?: return@runCatching
-                handledUids += uid
                 val mapping = mappingByUid[uid]
-                val changed = labelsChanged || mapping == null || mapping.lastPhoneUpdatedTs != s.lastUpdated
-                if (!changed) return@runCatching
+                val phoneChanged = mapping == null || mapping.lastPhoneUpdatedTs != s.lastUpdated
+                if (!phoneChanged && !labelsChanged) return@runCatching
+                // Only a real phone-side change claims the uid for this cycle (phone wins over a
+                // concurrent file edit). An unchanged contact must stay importable in Phase B, or
+                // edits arriving from other devices would never be applied.
+                if (phoneChanged) handledUids += uid
 
                 val record = contacts.readContact(s.contactId, uid, cfg.includePhotos, labelTitles)
                     ?: return@runCatching
@@ -179,6 +182,7 @@ class SyncEngine(
                     )
                     return@runCatching
                 }
+                handledUids += uid // about to overwrite the file, so Phase B must not re-import it
                 val content = VCardCodec.encode(record)
                 val docId = folder.write(treeUri, uid, content, mapping?.lastFileDocId)
                     ?: run { errors++; logEvent(SyncEventType.ERROR, uid, "Failed to write file"); return@runCatching }
