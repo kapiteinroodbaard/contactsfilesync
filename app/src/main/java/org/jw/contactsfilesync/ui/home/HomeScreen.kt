@@ -1,6 +1,10 @@
 package org.jw.contactsfilesync.ui.home
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.text.format.DateUtils
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,7 +14,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WarningAmber
@@ -30,8 +36,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -39,6 +47,9 @@ import kotlinx.coroutines.flow.map
 import org.jw.contactsfilesync.AppContainer
 import org.jw.contactsfilesync.data.prefs.SettingsRepository
 import org.jw.contactsfilesync.sync.SyncScheduler
+import org.jw.contactsfilesync.ui.rememberCheckedOnResume
+import org.jw.contactsfilesync.ui.rememberHibernationExempt
+import org.jw.contactsfilesync.ui.rememberOpenHibernationSettings
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -66,6 +77,19 @@ fun HomeScreen(
         .map { list -> list.any { it.state == WorkInfo.State.RUNNING } }
         .collectAsStateWithLifecycle(false)
     val isSyncing = runningInfos.isNotEmpty() || periodicRunning
+    val hibernationExempt = rememberHibernationExempt()
+    val openHibernationSettings = rememberOpenHibernationSettings()
+
+    // Contacts access can disappear after onboarding (auto-revoked for an unused app, or revoked
+    // by hand); offer to re-grant it here instead of only logging "Skipped".
+    val contactsGranted = rememberCheckedOnResume { ctx ->
+        listOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS).all {
+            ContextCompat.checkSelfPermission(ctx, it) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+    val contactsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { result -> if (result.values.all { it }) SyncScheduler.syncNow(context) }
 
     Scaffold(
         topBar = {
@@ -133,6 +157,29 @@ fun HomeScreen(
                 }
             }
 
+            if (!contactsGranted) {
+                WarningCard(
+                    icon = Icons.Filled.Contacts,
+                    title = "Contacts access was removed",
+                    body = "Syncing is paused. Tap to grant access again.",
+                    onClick = {
+                        contactsLauncher.launch(
+                            arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS),
+                        )
+                    },
+                )
+            }
+
+            if (!hibernationExempt) {
+                WarningCard(
+                    icon = Icons.Filled.PauseCircle,
+                    title = "Sync may stop silently",
+                    body = "If you don't open this app for a few months, Android revokes its contacts " +
+                        "access. Tap and turn off \"Manage app if unused\".",
+                    onClick = openHibernationSettings,
+                )
+            }
+
             Button(
                 onClick = { SyncScheduler.syncNow(context) },
                 enabled = !isSyncing,
@@ -141,6 +188,24 @@ fun HomeScreen(
                 Icon(Icons.Filled.Sync, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text("Sync now")
+            }
+        }
+    }
+}
+
+@Composable
+private fun WarningCard(icon: ImageVector, title: String, body: String, onClick: () -> Unit) {
+    Card(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+    ) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer)
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text(title, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onErrorContainer)
+                Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
             }
         }
     }

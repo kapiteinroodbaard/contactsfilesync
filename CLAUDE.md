@@ -131,6 +131,14 @@ repo/DAO Flows via `collectAsStateWithLifecycle` and call repositories/`SyncSche
   the count of DEVICE contacts that have a file — **not** a raw `contact_mapping` row count.
   Each sync also prunes mapping rows whose contact *and* file are both gone. (Displaying the raw
   row count previously caused a doubling bug after delete/re-import cycles.)
+- **App hibernation ("Manage app if unused")** is checked in the UI, not the engine
+  (`ui/UnusedAppRestrictions.kt`): after ~3 months unopened (background syncs don't count) Android
+  stops the app (no WorkManager runs) and auto-revokes contacts access; the SAF folder grant
+  survives (verified on an emulator). A hibernated app can't warn anyone, so onboarding and Home nag
+  until `isAutoRevokeWhitelisted` is true, and Home offers to re-grant contacts if revoked.
+  Emulator test: `cmd app_hibernation set-state`, then `device_config put permissions
+  auto_revoke_unused_threshold_millis2 1000` + `cmd jobscheduler run -u 0 -f
+  com.android.permissioncontroller 2`.
 - "Delete contacts by account" (Settings → Danger zone) uses `ContactsRepository.listAccounts()` /
   `deleteAccount()`; it deletes an account's contacts *and* their files (propagates everywhere),
   so it is gated behind a confirmation and requires an accessible folder.

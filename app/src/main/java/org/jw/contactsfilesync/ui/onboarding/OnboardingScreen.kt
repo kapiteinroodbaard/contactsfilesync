@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -55,6 +56,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.jw.contactsfilesync.AppContainer
 import org.jw.contactsfilesync.sync.SyncScheduler
+import org.jw.contactsfilesync.ui.rememberHibernationExempt
+import org.jw.contactsfilesync.ui.rememberOpenHibernationSettings
 
 @Composable
 fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
@@ -65,6 +68,8 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
     var notificationsGranted by remember { mutableStateOf(hasNotifications(context)) }
     var folderUri by remember { mutableStateOf<String?>(null) }
     var batteryUnrestricted by remember { mutableStateOf(isBatteryUnrestricted(context)) }
+    val hibernationExempt = rememberHibernationExempt()
+    val openHibernationSettings = rememberOpenHibernationSettings()
 
     // Re-check every permission when we return to this screen (e.g. after the system battery
     // dialog closes), so the checkmarks update without needing a second tap.
@@ -162,6 +167,17 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
                     // The list refreshes on ON_RESUME when the dialog closes.
                     requestBatteryExemption(context)
                 },
+            )
+            Spacer(Modifier.height(12.dp))
+            StepCard(
+                icon = Icons.Filled.PauseCircle,
+                title = "Keep running when unused",
+                subtitle = "Turn off \"Manage app if unused\". Otherwise Android silently " +
+                    "revokes contacts access and stops syncing after a few months without opening the app.",
+                done = hibernationExempt,
+                actionLabel = if (hibernationExempt) "Done" else "Open",
+                optional = true,
+                onAction = openHibernationSettings,
             )
 
             Spacer(Modifier.height(28.dp))
